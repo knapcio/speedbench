@@ -88,7 +88,10 @@ def scrape_spec(arm):
 def setup_engine(arm, a):
     """detect the engine and decide whether to ask for per-request step counters"""
     counters = scrape_spec(arm) if getattr(a, "metrics", False) else None
-    arm.engine = getattr(a, "engine", None) or engines.detect(arm.meta, counters)
+    # CLI metadata is human-entered, while engine feature selection uses
+    # canonical lowercase keys.  Keep an explicit ``SGLang`` spelling from
+    # silently disabling per-request speculative counters.
+    arm.engine = str(getattr(a, "engine", None) or engines.detect(arm.meta, counters)).strip().lower()
     mode = getattr(a, "per_request_stats", "auto")
     if mode == "on" or (mode == "auto" and arm.engine == "sglang" and getattr(a, "metrics", False)):
         arm.stats_field = STATS_FIELD.get(arm.engine)

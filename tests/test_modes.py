@@ -149,6 +149,20 @@ class EndToEndModes(unittest.TestCase):
         finally:
             m.stop()
 
+    def test_sglang_explicit_engine_is_case_insensitive(self):
+        m = Mock("--flavor", "sglang", "--step-ms", "1")
+        try:
+            path, _ = quiet(run.main, ["--url", m.url, "--engine", "SGLang", "--mode", "quick",
+                                       "--categories", "code", "--metrics", "--out", self.p("sg-case.json"),
+                                       "--quiet", "--warmup", "1", "--warmup-prefill", "0"])
+            doc = json.load(open(path[0], encoding="utf-8"))
+            self.assertEqual(doc["arm"]["engine"], "sglang")
+            self.assertEqual(doc["arm"]["stats_field"], "return_spec_tokens_details")
+            r = [x for x in doc["requests"] if x["kind"] == "measure"][0]
+            self.assertEqual(r["steps_source"], "response")
+        finally:
+            m.stop()
+
     def test_load_and_mix(self):
         m = Mock("--flavor", "gr8", "--proposed", "--step-ms", "2")
         try:
