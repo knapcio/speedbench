@@ -1,7 +1,7 @@
 """speedbench run: measure one or two OpenAI-compatible endpoints over a frozen workload.
 
-Modes: full / quick (the decode prompt set, one request per prompt) and agent / agent-quick (multi-turn agent
-conversations that grow turn by turn and exercise the prefix cache; see speedbench/agent.py). Options add engine
+Modes: balanced (decode, concurrency and prefill), full / quick (one request per prompt)
+and agent / agent-quick (multi-turn conversations using the prefix cache). Options add engine
 counters (--metrics), energy per token (--power-cmd) and a quality guard (--quality-guard)."""
 import argparse
 import copy
@@ -235,7 +235,7 @@ def prepare(arm, a, prompts=(), long_tokens=None, cpt=3.6):
         if not a.quiet:
             print("%-4s warm-up %d: %s" % (arm.label, i + 1, "ok" if w.get("ok") else w.get("error")),
                   file=sys.stderr, flush=True)
-    long_warmup(arm, a, a.warmup_prefill if long_tokens is None else long_tokens, cpt=cpt)
+    return long_warmup(arm, a, a.warmup_prefill if long_tokens is None else long_tokens, cpt=cpt)
 
 
 def long_warmup(arm, a, tokens, log=True, cpt=3.6):
@@ -249,6 +249,8 @@ def long_warmup(arm, a, tokens, log=True, cpt=3.6):
     if log and not getattr(a, "quiet", False):
         print("%-4s warm-up long prefill: %s" % (arm.label, "ok, %s prompt tokens, %.1f s" % (
             w.get("prompt_tokens"), w.get("ttft_s") or 0) if w.get("ok") else w.get("error")), file=sys.stderr, flush=True)
+    if w.get("ok") and w.get("prompt_tokens"):
+        w["chars_per_token"] = len(doc) / w["prompt_tokens"]
     return w
 
 
@@ -305,6 +307,12 @@ def run_jobs(arms, jobs, a, log, results):
                 pr = one(arm, p, a, 1, job["seed"])
                 rec["prime"] = {k: pr.get(k) for k in ("ok", "ttft_s", "prompt_tokens", "cached_tokens", "error")}
             r = derive(one(arm, p, a, a.max_tokens, job["seed"], metrics=a.metrics))
+            if a.mode == "balanced":
+                from .balanced import check_decode
+                check_decode(r)
+                if not rec["prime"]["ok"]:
+                    r["valid_decode"] = False
+                    r["decode_note"] = "priming failed"
             t_send = r.pop("t_send", None)
             if getattr(a, "sampler", None) is not None and t_send is not None:
                 rec["t_send_rel"] = round(t_send - a.sampler.origin, 4)
@@ -434,16 +442,19 @@ def main(argv=None):
     ap.add_argument("--label", default=None, help="label of this run (single-arm mode)")
     ap.add_argument("--block", default=None, help="boot/block id recorded in the result (e.g. boot1)")
     ap.add_argument("--out", default=None, help="output JSON (single arm) or prefix (two arms)")
-    ap.add_argument("--mode", choices=["full", "quick", "agent", "agent-quick"], default="full",
-                    help="full: 73 prompts x 256 tokens; quick: 30 x 160 (screen); agent: 8 multi-turn conversations, "
+    ap.add_argument("--mode", choices=["full", "quick", "balanced", "agent", "agent-quick"], default="full",
+                    help="balanced: 18 x 96 plus matched c4/c8 waves and 8K/32K prefill; "
+                         "full: 73 prompts x 256 tokens; quick: 30 x 160 (screen); agent: 8 multi-turn conversations, "
                          "48 requests x 160 tokens (prefix cache); agent-quick: 4 conversations x 4 turns")
+    ap.add_argument("--levels", help="balanced: select from 2,4,8,16,32,64 (default 4,8). C1 always included")
+    ap.add_argument("--contexts", help="balanced: fresh prefill sizes in tokens (default 8k,32k)")
     ap.add_argument("--isolate", choices=["text", "field", "none"], default="text",
                     help="agent modes: prefix-cache isolation between arms/runs: a salt line in the system message "
                          "(text), the cache_salt request field (field, vLLM), or none (separate fresh servers)")
     ap.add_argument("--prompts", default=None, help="prompt-set JSON (default: the shipped speedbench-v1)")
     ap.add_argument("--categories", default=None, help="comma list to restrict categories")
     ap.add_argument("--skip-tools", action="store_true", help="drop prompts that send a `tools` array")
-    ap.add_argument("--max-tokens", type=int, default=None, help="default 256 (full) / 160 (quick)")
+    ap.add_argument("--max-tokens", type=int, default=None, help="default 256 (full) / 96 (balanced) / 160 (quick, agent)")
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--top-p", type=float, default=None)
     ap.add_argument("--seeds", default="1,2,3", help="seeds used when --temperature > 0")
@@ -494,7 +505,9 @@ def main(argv=None):
     a = ap.parse_args(argv)
     agent_mode = a.mode in agent.MODES
     if a.max_tokens is None:
-        a.max_tokens = 256 if a.mode == "full" else 160
+        a.max_tokens = {"full": 256, "balanced": 96}.get(a.mode, 160)
+    from . import balanced
+    balanced.configure(a)
     if a.sentinels is None:
         a.sentinels = 4 if a.mode == "full" else 0 if agent_mode else 2
     if agent_mode:
@@ -544,7 +557,12 @@ def main(argv=None):
         n_selected = len({j["prompt"]["id"] for j in jobs})
     else:
         body, set_sha = P.load(a.prompts)
-        prompts = P.select(body, a.mode, a.skip_tools, cats)
+        if a.mode == "balanced":
+            from . import workload
+            body, set_sha = workload.load(body)
+            prompts = body["prompts"]
+        else:
+            prompts = P.select(body, a.mode, a.skip_tools, cats)
         jobs, sentinels = plan(prompts, a)
         n_selected = len(prompts)
     if not jobs:
@@ -566,10 +584,16 @@ def main(argv=None):
             msg = "%-4s %3d/%d %-16s FAILED %s" % (arm.label, n + 1, total, rec["key"], rec.get("error"))
         print(msg, file=sys.stderr, flush=True)
 
+    screens, warmups = {}, {}
     a.sampler = power.start(a)
     try:
         for arm in arms:
-            prepare(arm, a, prompts)
+            tokens = a.warmup_prefill
+            if a.mode == "balanced":
+                limit = balanced.model_limit(arm)
+                if limit:
+                    tokens = min(tokens, int(limit * 0.9))
+            warmups[arm.label] = prepare(arm, a, prompts, long_tokens=tokens) or {}
         idle_w = power.idle(a.sampler, a.power_idle)
         results = {arm.label: [] for arm in arms}
         wall = None
@@ -601,10 +625,19 @@ def main(argv=None):
         if a.conc == 1:
             for lab in results:
                 power.annotate(results[lab], a.sampler)
+    # Keep extra probes outside the decode energy window, sentinels and paired statistics.
+    if a.mode == "balanced":
+        for arm in arms:
+            warm = warmups[arm.label]
+            screen = balanced.measure(arm, a, body, jobs, results[arm.label], warm.get("chars_per_token", 3.6))
+            screen["warmup"] = {k: warm[k] for k in ("ok", "prompt_tokens", "error") if k in warm}
+            screens[arm.label] = screen
     run_id = uuid.uuid4().hex
     settings = {k: getattr(a, k) for k in ("mode", "max_tokens", "temperature", "top_p", "effort", "effort_field",
                                            "conc", "repeats", "variants", "prime", "skip_tools",
                                            "categories", "sentinels")}
+    if screens:
+        settings.update(levels=a.levels, contexts=a.contexts, thinking=a.thinking, wave_prime=True)
     settings["seeds"] = a.seeds if a.temperature > 0 else None
     settings["prime"] = bool(a.prime and a.conc == 1)
     settings["extra_body"] = extra
@@ -645,6 +678,8 @@ def main(argv=None):
                 tok = sum(r.get("completion_tokens") or 0 for r in recs if r.get("ok") and r["kind"] == "measure")
                 if tok:
                     doc["summary"]["energy_phase_j_per_tok"] = round(phase["energy_j"] / tok, 5)
+        if screens:
+            doc["balanced"] = screens[arm.label]
         if guards:
             doc["guard"] = guards[arm.label]
         if len(arms) == 1:
@@ -660,6 +695,9 @@ def main(argv=None):
         s = doc["summary"]
         print("%s: %s" % (arm.label, json.dumps({k: s[k] for k in s if k in ("ALL", "failed", "valid_decode",
                                                                                "sentinel", "aggregate_throughput_tok_s")})))
+        if screens:
+            from . import report
+            report.print_balanced(doc["balanced"], sys.stdout.write)
         if s.get("agent"):
             ag = s["agent"]
             print("%s: agent: cold TTFT %s ms, cached-turn TTFT %s ms, cache hit vs ideal %s, e2e %s s; cache isolation "

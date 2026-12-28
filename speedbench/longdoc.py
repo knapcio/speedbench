@@ -87,7 +87,7 @@ def calibrate(url, model, headers=None, chat_tokens=None):
     return (len(sample) - len(small)) / (n_big - n_small), method
 
 
-def sized(url, model, target_tokens, cpt, seed=0, salt=None, question=QUESTIONS[0], headers=None, tol=0.01, tries=6):
+def sized(url, model, target_tokens, cpt, seed=0, salt=None, question=QUESTIONS[0], headers=None, tol=0.01, tries=6, source=None):
     """a document whose chat prompt (document + question) has ~target_tokens tokens. Sections differ in token
     density, so one characters-per-token ratio misses by up to ~10-20 %: with /tokenize every candidate is counted
     and the length is searched (secant steps inside a bracket) until the count is within tol. Returns
@@ -98,7 +98,7 @@ def sized(url, model, target_tokens, cpt, seed=0, salt=None, question=QUESTIONS[
     lo = hi = None                                    # (chars, tokens) below / above the target
     best = None
     for _ in range(tries):
-        doc = document(n_chars, seed=seed, salt=salt)
+        doc = source(n_chars, salt) if source else document(n_chars, seed=seed, salt=salt)
         n = count_tokens(url, model, messages(doc, question)[0]["content"], headers)
         if not n:
             return doc, None, False

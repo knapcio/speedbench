@@ -45,6 +45,15 @@ def headline(doc):
                           "cache_hit": ag["cached"].get("cache_hit_vs_ideal"), "e2e_s": ag["cached"].get("median_e2e_s"),
                           "prompt_tokens_cold": ag["cold"].get("median_prompt_tokens"),
                           "new_tokens_cached": ag["cached"].get("median_new_tokens")}
+        if doc.get("balanced"):
+            b = doc["balanced"]
+            h["c1"] = b.get("c1")
+            h["tools"] = b.get("tools")
+            h["waves"] = {str(r["conc"]): {k: r.get(k) for k in (
+                "block_tok_s", "decode_tok_s", "median_stream_tok_s", "median_ttft_ms", "failed",
+                "peak_in_flight_by_wave", "peak_decoding_by_wave", "mean_decoding", "reasoning_only", "early_stop")} for r in b["levels"]}
+            h["prefill"] = {str(r["context"]): {k: r.get(k) for k in (
+                "prompt_tokens", "cached_tokens", "ttft_s", "prefill_tok_s", "error", "corpus", "cache_unknown")} for r in b["prefill"]}
         if doc.get("guard"):
             h["guard"] = "%d/%d" % (doc["guard"]["passed"], doc["guard"]["total"])
         return h
@@ -155,7 +164,7 @@ def table(entries):
              "descriptive. Decode tok/s = geometric mean over prompts of per-request decode tok/s (c1). "
              "An A/B claim needs `compare` on interleaved runs, not two rows of this table._\n")
     if dec:
-        w.append("\n#### Decode, c1 (full / quick)\n\n")
+        w.append("\n#### Decode, c1 (full / quick / balanced)\n\n")
         w.append("| date | label | model | quant | engine | hardware | thinking / effort | mode | tok/s | "
                  "prose | code | struct. | agentic | multi | longctx | TTFT ms | step ms | tok/step | tok/J | "
                  "host / clocks |\n")
@@ -168,6 +177,19 @@ def table(entries):
                 "%s %s" % (e.get("mode"), h.get("max_tokens") or ""), h.get("geomean_tok_s"), h.get("prose"),
                 h.get("code"), h.get("structured"), h.get("agentic"), h.get("multilingual"), h.get("longctx"),
                 h.get("median_ttft_ms"), h.get("median_step_ms"), h.get("tokens_per_step"), _tpj(h), _host(e))))
+    screens = [e for e in dec if e["headline"].get("waves")]
+    if screens:
+        w.append("\n#### Balanced (screen only, tok/s)\n\n")
+        w.append("| date | label | model | engine | streams and block rate | input tokens and prefill rate |\n")
+        w.append("|---|---|---|---|---|---|\n")
+        for e in screens:
+            h = e["headline"]
+            def rates(rows, field, key=None):
+                return ", ".join("%s → %s" % (r.get(key) or n, _c(r.get(field)))
+                                 for n, r in sorted(rows.items(), key=lambda item: int(item[0])))
+            w.append("| %s |\n" % " | ".join(_c(x) for x in (
+                (e.get("date") or "")[:16].replace("T", " "), e.get("label"), e.get("model"), _engine(e),
+                rates(h["waves"], "block_tok_s"), rates(h["prefill"], "prefill_tok_s", "prompt_tokens"))))
     if agt:
         w.append("\n#### Multi-turn agent, c1 (prefix cache; medians over turns)\n\n")
         w.append("| date | label | model | quant | engine | hardware | thinking / effort | mode | turn-1 TTFT ms | "

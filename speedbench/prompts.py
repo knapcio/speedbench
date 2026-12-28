@@ -25,6 +25,9 @@ def load(path=None):
 
 
 def select(body, mode="full", skip_tools=False, categories=None):
+    if mode == "balanced":
+        from . import workload
+        return workload.build(body)["prompts"]
     out = []
     for p in body["prompts"]:
         if mode == "quick" and not p.get("quick"):

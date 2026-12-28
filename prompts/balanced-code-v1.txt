@@ -1,0 +1,1241 @@
+"""Paired statistics for decode-speed A/B (stdlib only).
+
+Model for the paired per-prompt log speed ratio of arm B over arm A:
+
+    y[arm][run][i] = m[arm][i] + b[arm][run] + e      (b = boot/run shock shared by all prompts of a run)
+    d_i            = mean_runs y[B][.][i] - mean_runs y[A][.][i]
+
+The estimate is a fixed-weight mean of d_i (weights = prompt-set category weights, i.e. equal per prompt).
+Its variance has a prompt part (stratified sample variance of d_i, which already contains trajectory luck and
+request noise) and a boot part sigma_b^2/R per arm, with sigma_b from a two-way ANOVA of each arm's runs (needs
+>= 2 runs) or, with one run, from a declared prior. The confidence interval and p-value use Student t with
+Welch-Satterthwaite degrees of freedom, so one model drives both.
+"""
+import math
+import random
+import statistics
+
+Z975 = 1.959963984540054
+Z80 = 0.8416212335729143
+
+
+# ------------------------------------------------------------------------------------------ distributions
+def _betacf(a, b, x):
+    """Continued fraction for the regularized incomplete beta (Numerical Recipes, modified Lentz)."""
+    tiny = 1e-300
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c, d = 1.0, 1.0 - qab * x / qap
+    d = 1.0 / (d if abs(d) > tiny else tiny)
+    h = d
+    for m in range(1, 400):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        d = 1.0 / (d if abs(d) > tiny else tiny)
+        c = 1.0 + aa / c
+        c = c if abs(c) > tiny else tiny
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        d = 1.0 / (d if abs(d) > tiny else tiny)
+        c = 1.0 + aa / c
+        c = c if abs(c) > tiny else tiny
+        de = d * c
+        h *= de
+        if abs(de - 1.0) < 1e-14:
+            break
+    return h
+
+
+def betainc(a, b, x):
+    if x <= 0:
+        return 0.0
+    if x >= 1:
+        return 1.0
+    lbt = math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log1p(-x)
+    if x < (a + 1) / (a + b + 2):
+        return math.exp(lbt) * _betacf(a, b, x) / a
+    return 1.0 - math.exp(lbt) * _betacf(b, a, 1 - x) / b
+
+
+def t_cdf(t, df):
+    if df is None or math.isinf(df) or df > 1e6:
+        return statistics.NormalDist().cdf(t)
+    x = df / (df + t * t)
+    p = 0.5 * betainc(df / 2.0, 0.5, x)
+    return 1 - p if t > 0 else p
+
+
+def t_ppf(q, df):
+    if df is None or math.isinf(df) or df > 1e6:
+        return statistics.NormalDist().inv_cdf(q)
+    lo, hi = -1e3, 1e3
+    for _ in range(200):
+        mid = (lo + hi) / 2
+        if t_cdf(mid, df) < q:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
+
+
+# ------------------------------------------------------------------------------------------ helpers
+def pct(x):
+    """log ratio -> percent change"""
+    return (math.exp(x) - 1) * 100
+
+
+def quantile(v, q):
+    v = sorted(v)
+    if not v:
+        return None
+    pos = (len(v) - 1) * q
+    lo, hi = math.floor(pos), math.ceil(pos)
+    return v[lo] + (v[hi] - v[lo]) * (pos - lo)
+
+
+def hodges_lehmann(d):
+    w = [(d[i] + d[j]) / 2 for i in range(len(d)) for j in range(i, len(d))]
+    return statistics.median(w)
+
+
+def winsorized_mean(d, k=3.0):
+    med = statistics.median(d)
+    mad = statistics.median(abs(x - med) for x in d) * 1.4826
+    if mad == 0:
+        return statistics.fmean(d), []
+    lo, hi = med - k * mad, med + k * mad
+    clipped = [i for i, x in enumerate(d) if x < lo or x > hi]
+    return statistics.fmean(min(max(x, lo), hi) for x in d), clipped
+
+
+def anova_boot(Y):
+    """Y: runs x prompts matrix (complete). Returns (sigma_b^2, df_b, ms_resid) for y = m_i + b_r + e."""
+    R, N = len(Y), len(Y[0])
+    if R < 2 or N < 2:
+        return None, None, None
+    g = statistics.fmean(v for row in Y for v in row)
+    pm = [statistics.fmean(Y[r][i] for r in range(R)) for i in range(N)]
+    rm = [statistics.fmean(row) for row in Y]
+    ms_run = N * sum((m - g) ** 2 for m in rm) / (R - 1)
+    ms_e = sum((Y[r][i] - pm[i] - rm[r] + g) ** 2 for r in range(R) for i in range(N)) / ((R - 1) * (N - 1))
+    return max(0.0, (ms_run - ms_e) / N), R - 1, ms_e
+
+
+# ------------------------------------------------------------------------------------------ main analysis
+def paired(A, B, cats, boot_prior_sd=0.01, alpha=0.05, n_boot=4000, seed=1, weights=None, cluster=None,
+           prior_df=4, shared_boot_sd=None, partial=False):
+    """A, B: lists of runs; each run is {key: log value}. cats: {key: category}.
+
+    Keys are grouped per cluster (prompt id: seeds, trajectory variants and repeats of one prompt are not
+    independent samples). A cluster is used only if ALL its planned keys are valid in every run of both arms
+    (dropping a failed variant would bias the prompt's mean); its keys are averaged inside each run. Category
+    weights are frozen at the planned prompt counts unless `weights` is given, so exclusions do not reweight.
+    Returns the overall estimate and per-category estimates on the log scale.
+
+    partial=True (T>0 with seeds): a cluster is used with those of its keys that are valid in every run of both
+    arms; a (prompt, seed) pair missing in either arm is dropped from both. At T>0 every seed is an independent
+    draw of the same distribution, so dropping a pair does not shift the prompt's expected difference the way a
+    failed T=0 variant would (variants differ systematically). Dropped pairs are counted (pairs_dropped).
+    """
+    cl = cluster or {}
+    planned = {}
+    for k in cats:
+        planned.setdefault(cl.get(k, k), []).append(k)
+    if partial:
+        clusters = {c: sorted(k for k in ks if all(k in r for r in A) and all(k in r for r in B))
+                    for c, ks in planned.items()}
+        clusters = {c: ks for c, ks in clusters.items() if ks}
+    else:
+        clusters = {c: sorted(ks) for c, ks in planned.items()
+                    if all(k in r for k in ks for r in A) and all(k in r for k in ks for r in B)}
+    pairs_planned = sum(len(ks) for ks in planned.values())
+    pairs_used = sum(len(ks) for ks in clusters.values())
+    excluded = sorted(set(planned) - set(clusters))
+    planned_counts = {}
+    for c, ks in planned.items():
+        planned_counts[cats[ks[0]]] = planned_counts.get(cats[ks[0]], 0) + 1
+    if len(clusters) < 3:
+        raise ValueError("fewer than 3 prompts valid in every run of both arms")
+    A = [{c: statistics.fmean(r[k] for k in ks) for c, ks in clusters.items()} for r in A]
+    B = [{c: statistics.fmean(r[k] for k in ks) for c, ks in clusters.items()} for r in B]
+    cats = {c: cats[ks[0]] for c, ks in clusters.items()}
+    keys = sorted(clusters)
+    YA = [[r[k] for k in keys] for r in A]
+    YB = [[r[k] for k in keys] for r in B]
+    mA = [statistics.fmean(YA[r][i] for r in range(len(A))) for i in range(len(keys))]
+    mB = [statistics.fmean(YB[r][i] for r in range(len(B))) for i in range(len(keys))]
+    d = [b - a for a, b in zip(mA, mB)]
+    boot = {}
+    shared_est = None
+    if shared_boot_sd is not None and len(YA) >= 2 and len(YA) == len(YB):
+        # several interleaved sessions: the session shock cancels inside each session, but the paired difference
+        # can still move from session to session (order effects, a lever whose cost depends on host state).
+        # Estimate that from the data: two-way ANOVA (session x prompt) of the per-session differences, pooled
+        # with the residual prior. Luck is identical in every session (same T=0 text), so it sits in the prompt
+        # term and is not counted again here.
+        D = [[YB[r][i] - YA[r][i] for i in range(len(keys))] for r in range(len(YA))]
+        s2, df_s, _ = anova_boot(D)
+        pooled = (prior_df * shared_boot_sd ** 2 + df_s * s2) / (prior_df + df_s)
+        shared_est = {"sigma_session_anova": math.sqrt(s2), "anova_df": df_s, "sigma_pooled": math.sqrt(pooled)}
+    for name, Y in (("A", YA), ("B", YB)):
+        if shared_boot_sd is not None:
+            # both arms ran interleaved on the same boots: the boot shock cancels in d_i; what remains is a
+            # residual (order/drift) term for the difference, split over the two arms (sigma/sqrt(2) each)
+            if shared_est:
+                boot[name] = {"runs": len(Y), "sigma_b": shared_est["sigma_pooled"] / math.sqrt(2),
+                              "df": (prior_df + shared_est["anova_df"]) / 2.0,
+                              "source": "shared sessions: anova+prior", **shared_est}
+            else:
+                boot[name] = {"runs": len(Y), "sigma_b": shared_boot_sd / math.sqrt(2), "df": math.inf,
+                              "source": "shared boots (interleaved), residual prior"}
+            continue
+        s2, df, mse = anova_boot(Y)
+        if s2 is None:
+            boot[name] = {"runs": len(Y), "sigma_b": boot_prior_sd, "df": math.inf, "source": "prior"}
+        else:
+            # a 1-3 df ANOVA estimate is often ~0; pool it with the prior as `prior_df` pseudo-observations
+            pooled = (prior_df * boot_prior_sd ** 2 + df * s2) / (prior_df + df)
+            boot[name] = {"runs": len(Y), "sigma_b": math.sqrt(pooled), "df": prior_df + df,
+                          "source": "anova+prior", "sigma_b_anova": math.sqrt(s2), "anova_df": df,
+                          "sigma_resid": math.sqrt(mse)}
+
+    by_cat = {}
+    for i, k in enumerate(keys):
+        by_cat.setdefault(cats[k], []).append(d[i])
+    multi = [v for v in by_cat.values() if len(v) >= 2]
+    pooled_var = (sum(sum((x - statistics.fmean(v)) ** 2 for x in v) for v in multi)
+                  / max(1, sum(len(v) - 1 for v in multi))) if multi else 0.0
+
+    def estimate(idx, w_by_cat):
+        groups = {}
+        for i in idx:
+            groups.setdefault(cats[keys[i]], []).append(d[i])
+        tot = sum(w_by_cat[c] for c in groups)
+        w = {c: w_by_cat[c] / tot for c in groups}
+        est = sum(w[c] * statistics.fmean(v) for c, v in groups.items())
+        vp, dfp_terms = 0.0, []
+        for c, v in groups.items():
+            if len(v) >= 2:
+                term = w[c] ** 2 * statistics.variance(v) / len(v)
+                vp += term
+                dfp_terms.append((term, len(v) - 1))
+            else:                       # a single prompt carries no variance estimate: borrow the pooled one
+                vp += w[c] ** 2 * pooled_var
+        vb_terms = [(boot[a]["sigma_b"] ** 2 / boot[a]["runs"], boot[a]["df"]) for a in ("A", "B")]
+        var = vp + sum(t for t, _ in vb_terms)
+        den = sum(t * t / df for t, df in dfp_terms + vb_terms if df and not math.isinf(df) and t > 0)
+        df = (var * var / den) if den > 0 else math.inf
+        se = math.sqrt(var)
+        tq = t_ppf(1 - alpha / 2, df)
+        p = 2 * (1 - t_cdf(abs(est) / se, df)) if se > 0 else 0.0
+        return {"n": len(idx), "est": est, "se": se, "se_prompt": math.sqrt(vp), "df": df,
+                "ci": [est - tq * se, est + tq * se], "p": p, "groups": groups}
+
+    present = {}
+    for k in keys:
+        present[cats[k]] = present.get(cats[k], 0) + 1
+    w_by_cat = dict(weights) if weights else {c: planned_counts[c] for c in present}
+    overall = estimate(range(len(keys)), w_by_cat)
+    per_cat = {}
+    for c in sorted(present):
+        per_cat[c] = estimate([i for i, k in enumerate(keys) if cats[k] == c], {c: 1.0})
+        per_cat[c].pop("groups")
+    groups = overall.pop("groups")
+    # pooled within-category SD of d_i (the per-prompt noise that sets the sample size)
+    ss = sum(sum((x - statistics.fmean(v)) ** 2 for x in v) for v in groups.values())
+    dof = sum(len(v) - 1 for v in groups.values())
+    sd_d = math.sqrt(ss / dof) if dof > 0 else float("nan")
+    # power: MDE at 80 % power, and prompts needed for a 1 % MDE with the same per-prompt SD when every arm
+    # has R runs (at deterministic T=0 extra runs shrink only the boot term, not trajectory luck)
+    zsum = t_ppf(1 - alpha / 2, overall["df"]) + t_ppf(0.8, overall["df"])
+    mde = zsum * overall["se"]
+    target = math.log(1.01) / zsum
+    need = {}
+    for R in (1, 2, 4):
+        vb = sum(boot[a]["sigma_b"] ** 2 / R for a in ("A", "B"))
+        need[R] = None if target ** 2 <= vb else math.ceil(sd_d ** 2 / (target ** 2 - vb))
+    # sensitivity lines (descriptive, not the verdict)
+    wm, clipped = winsorized_mean(d)
+    hl = hodges_lehmann(d)
+    loo = max(abs(statistics.fmean(d[:i] + d[i + 1:]) - statistics.fmean(d)) for i in range(len(d)))
+    rng = random.Random(seed)
+    bs = []
+    idx_by_cat = {}
+    for i, k in enumerate(keys):
+        idx_by_cat.setdefault(cats[k], []).append(i)
+    wsum = sum(w_by_cat[c] for c in idx_by_cat)
+    for _ in range(n_boot):
+        e = 0.0
+        for c, idx in idx_by_cat.items():
+            e += w_by_cat[c] / wsum * statistics.fmean(d[rng.choice(idx)] for _ in idx)
+        bs.append(e)
+    order = sorted(range(len(d)), key=lambda i: d[i])
+    return {
+        "overall": overall, "categories": per_cat, "boot": boot, "n_prompts": len(keys),
+        "excluded": excluded, "pairs_planned": pairs_planned, "pairs_dropped": pairs_planned - pairs_used,
+        "used_keys": sorted(k for ks in clusters.values() for k in ks), "sd_d": sd_d, "mde80": mde, "prompts_for_1pct": need,
+        "bootstrap_ci_prompt_only": [quantile(bs, alpha / 2), quantile(bs, 1 - alpha / 2)],
+        "median_d": statistics.median(d), "hodges_lehmann": hl, "winsorized_mean": wm,
+        "winsorized": [keys[i] for i in clipped], "loo_max_shift": loo,
+        "worst": [(keys[i], d[i]) for i in order[:3]], "best": [(keys[i], d[i]) for i in order[-3:][::-1]],
+        "per_prompt": {k: d[i] for i, k in enumerate(keys)},
+    }
+
+
+def verdict(res, alpha=0.05):
+    o = res["overall"]
+    lo, hi = o["ci"]
+    if lo > 0:
+        return "B FASTER"
+    if hi < 0:
+        return "B SLOWER"
+    return "NO DETECTABLE DIFFERENCE (MDE80 %.1f %%)" % pct(res["mde80"])
+
+
+def _binom_two_sided(k, n):
+    """two-sided exact binomial p-value for k of n at p = 0.5"""
+    if n == 0:
+        return 1.0
+    k = min(k, n - k)
+    return min(1.0, 2 * sum(math.comb(n, i) for i in range(k + 1)) / 2 ** n)
+
+
+def exclusion_check(A, B, cats, res, paired_kw):
+    """Is the verdict robust to the requests that were excluded (failed, or too short to time)?
+
+    Exclusions can depend on the outcome: if the slow trajectories of one arm are also the short ones, dropping them
+    makes that arm look faster although nothing changed. Two checks:
+      1. attribution: for every dropped key, which arm lacks a valid value (A only, B only, both); a two-sided exact
+         binomial test of A-only vs B-only drops. Drops concentrated in one arm are associated with the arm.
+      2. worst-case bound: every dropped value is imputed at the least favourable end of what that arm produced on the
+         prompt's other keys, or at the least favourable paired difference observed anywhere, whichever is worse, and
+         the CI is recomputed. If it then includes zero, the verdict depends on the exclusions. Values more extreme
+         than anything observed cannot be bounded: hence also the cap on dropped pairs.
+    A, B: runs as given to paired(); res: the paired() result; paired_kw: its other arguments."""
+    used = set(res["used_keys"])
+    dropped = [k for k in cats if k not in used]
+    okA = {k for k in cats if all(k in r for r in A)}
+    okB = {k for k in cats if all(k in r for r in B)}
+    a_only = [k for k in dropped if k not in okA and k in okB]
+    b_only = [k for k in dropped if k in okA and k not in okB]
+    both = [k for k in dropped if k not in okA and k not in okB]
+    out = {"dropped": len(dropped), "a_only": len(a_only), "b_only": len(b_only), "both": len(both),
+           "p_imbalance": _binom_two_sided(len(a_only), len(a_only) + len(b_only)), "bound_ci": None}
+    lo, hi = res["overall"]["ci"]
+    if dropped and (lo > 0 or hi < 0):
+        faster = lo > 0                     # the verdict to challenge: B FASTER (else B SLOWER)
+        out["direction"] = 1 if faster else -1
+        cl = paired_kw.get("cluster") or {}
+        mA = {k: statistics.fmean(r[k] for r in A) for k in okA}
+        mB = {k: statistics.fmean(r[k] for r in B) for k in okB}
+        d = [mB[k] - mA[k] for k in used]
+        d_imp = min(d) if faster else max(d)
+        # per prompt, the range of the values each arm produced on its other keys (seeds, turns): a dropped value
+        # is imputed at the end of that range least favourable to the verdict, or at the least favourable paired
+        # difference observed anywhere, whichever is worse
+        byA, byB = {}, {}
+        for k in mA:
+            byA.setdefault(cl.get(k, k), []).append(mA[k])
+        for k in mB:
+            byB.setdefault(cl.get(k, k), []).append(mB[k])
+        pick_b, pick_a = (min, max) if faster else (max, min)
+        worse = min if faster else max
+        A2 = [dict(r) for r in A]
+        B2 = [dict(r) for r in B]
+        for k in dropped:
+            c = cl.get(k, k)
+            if k in b_only:
+                va = mA[k]
+                vb = worse(va + d_imp, pick_b(byB[c])) if byB.get(c) else va + d_imp
+            elif k in a_only:
+                vb = mB[k]
+                va = vb - d_imp
+                if byA.get(c):
+                    va = pick_a(va, pick_a(byA[c]))
+            elif k in both:
+                va = pick_a(byA[c]) if byA.get(c) else 0.0
+                vb = worse(va + d_imp, pick_b(byB[c])) if byB.get(c) else va + d_imp
+            else:
+                continue
+            for r in A2:
+                r[k] = va
+            for r in B2:
+                r[k] = vb
+        try:
+            r2 = paired(A2, B2, cats, **dict(paired_kw, n_boot=0))
+            out["bound_ci"] = r2["overall"]["ci"]
+            out["bound_est"] = r2["overall"]["est"]
+        except ValueError:
+            pass
+    return out
+
+
+def exclusion_rule(check, planned_pairs):
+    """None if the verdict may stand, else the reason to withhold it"""
+    single = check["a_only"] + check["b_only"]
+    if single >= 5 and check["p_imbalance"] < 0.10:
+        return ("exclusions concentrated in one arm (A only %d, B only %d, p=%.2g): when an arm's failures or short "
+                "outputs are also its slow (or fast) ones, dropping them fakes an effect" % (
+                    check["a_only"], check["b_only"], check["p_imbalance"]))
+    ci = check.get("bound_ci")
+    if ci is not None:
+        # the verdict must keep its direction: a sensitivity CI that includes zero or lies on the other side
+        # (a reversal) means the verdict depends on the exclusions
+        kept = ci[0] > 0 if check.get("direction", 1) > 0 else ci[1] < 0
+        if not kept:
+            return ("not robust to exclusions: with the %d dropped pairs imputed at the least favourable observed "
+                    "values the CI is [%+.2f, %+.2f] %%, which %s" % (
+                        check["dropped"], pct(ci[0]), pct(ci[1]),
+                        "includes zero" if ci[0] <= 0 <= ci[1] else "reverses the verdict"))
+    return None
+
+"""Streaming OpenAI-compatible client: one request, timed at the client.
+
+Only the Python standard library. Handles the stream shapes of vLLM, SGLang, llama.cpp and gr8: deltas with
+`content`, `reasoning_content` or `reasoning`, tool-call deltas keyed by index, usage-only chunks, chunks with
+empty `choices`, and an optional cumulative `usage` on every chunk (vLLM `continuous_usage_stats`).
+"""
+import hashlib
+import http.client
+import json
+import time
+import urllib.error
+import urllib.request
+
+REASONING_KEYS = ("reasoning_content", "reasoning")
+
+
+class RequestFailed(Exception):
+    pass
+
+
+def http_json(url, body=None, timeout=30, headers=None):
+    data = None if body is None else json.dumps(body).encode()
+    h = {"Content-Type": "application/json"}
+    h.update(headers or {})
+    req = urllib.request.Request(url, data=data, headers=h)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode() or "null"), dict(r.headers)
+
+
+def http_text(url, timeout=10, headers=None):
+    req = urllib.request.Request(url, headers=headers or {})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode(errors="replace")
+
+
+def _iter_sse(resp):
+    """Yield the data payload of each SSE event (handles multi-line `data:` fields and CRLF)."""
+    buf = []
+    for raw in resp:
+        line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+        if not line:
+            if buf:
+                yield "\n".join(buf)
+                buf = []
+            continue
+        if line.startswith(":"):
+            continue
+        if line.startswith("data:"):
+            buf.append(line[5:].lstrip(" "))
+    if buf:
+        yield "\n".join(buf)
+
+
+def stream_chat(base_url, body, timeout=900, headers=None, clock=time.perf_counter):
+    """Send one streaming chat request; return client-side timings, token counts and the output.
+
+    t_first / t_last are the arrival times of the first and last event that carried generated text (content,
+    reasoning or a tool-call fragment). Token counts come from the server's `usage` only. A request counts as
+    complete only if the stream ended normally with a finish_reason and a final usage; anything else raises
+    RequestFailed. When every text event carried a cumulative usage (continuous usage stats) the decode
+    interval's token count is exact: tokens(last text event) - tokens(first text event).
+    """
+    url = base_url.rstrip("/") + "/v1/chat/completions"
+    h = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+    h.update(headers or {})
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=h)
+    S = {"t_first": None, "t_last": None, "usage": None, "finish": None, "content": [], "reasoning": [],
+         "tools": {}, "chunks": [], "n_events": 0, "ev_after_first": 0, "n_steps": 0, "extras": {}}
+    t_send = clock()
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode(errors="replace")[:500]
+        raise RequestFailed("HTTP %d: %s" % (e.code, detail)) from None
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+        raise RequestFailed("connection: %r" % (e,)) from None
+    done = False
+    try:
+        with resp:
+            for data in _iter_sse(resp):
+                if data.strip() == "[DONE]":
+                    done = True
+                    break
+                _event(S, data, clock(), t_send)
+    except RequestFailed:
+        raise
+    except (OSError, http.client.HTTPException, ValueError) as e:     # timeouts, resets, truncated bodies
+        raise RequestFailed("stream interrupted: %r" % (e,)) from None
+    t_end = clock()
+    usage = S["usage"]
+    if usage is None or not usage.get("completion_tokens"):
+        raise RequestFailed("stream ended without usage.completion_tokens (no throughput can be computed)")
+    if S["finish"] is None:
+        raise RequestFailed("stream ended without a finish_reason (truncated response)")
+    chunks = S["chunks"]
+    exact = bool(chunks) and chunks[0][2] >= 0 and chunks[-1][2] >= 0
+    out_c, out_r = "".join(S["content"]), "".join(S["reasoning"])
+    tools = S["tools"]
+    tool_list = [{"name": tools[k]["name"], "arguments": tools[k]["arguments"]} for k in sorted(tools)]
+    h_text = hashlib.sha256(json.dumps([out_r, out_c, tool_list], ensure_ascii=False).encode()).hexdigest()
+    details = usage.get("completion_tokens_details") or {}
+    pdetails = usage.get("prompt_tokens_details") or {}
+    reasoning_tokens = details.get("reasoning_tokens")
+    if reasoning_tokens is None:
+        reasoning_tokens = _reasoning_tokens_from_chunks(chunks)
+    t_first, t_last = S["t_first"], S["t_last"]
+    return {
+        "t_send": t_send, "ttft_s": None if t_first is None else t_first - t_send,
+        "decode_s": None if t_first is None else t_last - t_first, "total_s": t_end - t_send,
+        "prompt_tokens": usage.get("prompt_tokens"), "completion_tokens": usage["completion_tokens"],
+        "cached_tokens": pdetails.get("cached_tokens"), "reasoning_tokens": reasoning_tokens,
+        "boundary": "exact" if exact else "assumed",
+        "first_chunk_tokens": chunks[0][2] if exact else None,
+        "last_chunk_tokens": chunks[-1][2] if exact else None,
+        "finish_reason": S["finish"], "done_marker": done,
+        "n_chunks": len(chunks), "n_events": S["n_events"], "n_steps": S["n_steps"],
+        "reasoning_chars": len(out_r), "content_chars": len(out_c), "tool_calls": len(tool_list),
+        "sha256": h_text, "text": {"reasoning": out_r, "content": out_c, "tool_calls": tool_list},
+        "chunks": chunks, "extras": S["extras"] or None,
+    }
+
+
+def _event(S, data, now, t_send):
+    try:
+        j = json.loads(data)
+    except ValueError:
+        raise RequestFailed("bad SSE payload: %r" % data[:200]) from None
+    S["n_events"] += 1
+    if j.get("error"):
+        raise RequestFailed("stream error: %s" % (j["error"],))
+    if j.get("usage"):
+        S["usage"] = j["usage"]
+        if isinstance(j["usage"], dict) and j["usage"].get("step_stats"):
+            S["extras"]["step_stats"] = j["usage"]["step_stats"]     # proposed gr8 per-request counters
+    if j.get("sglext"):
+        S["extras"]["sglext"] = j["sglext"]                           # SGLang per-request spec details
+    if j.get("choices") and S["t_first"] is not None:
+        S["ev_after_first"] += 1
+    got, chan = 0, ""
+    for ch in j.get("choices") or []:
+        d = ch.get("delta") or {}
+        c = d.get("content")
+        if c:
+            S["content"].append(c)
+            got += len(c)
+            chan += "c"
+        for k in REASONING_KEYS:
+            rc = d.get(k)
+            if rc:
+                S["reasoning"].append(rc)
+                got += len(rc)
+                chan += "r"
+                break
+        for tc in d.get("tool_calls") or []:
+            slot = S["tools"].setdefault(tc.get("index", 0), {"name": "", "arguments": ""})
+            fn = tc.get("function") or {}
+            if fn.get("name"):
+                slot["name"] += fn["name"]
+            if fn.get("arguments"):
+                slot["arguments"] += fn["arguments"]
+                got += len(fn["arguments"])
+            chan += "t"
+        if ch.get("finish_reason"):
+            S["finish"] = ch["finish_reason"]
+    if got or "t" in chan:
+        cum = (j.get("usage") or {}).get("completion_tokens")
+        cum = -1 if cum is None else cum
+        if S["t_first"] is None:
+            S["t_first"] = now
+        S["t_last"] = now
+        S["n_steps"] = S["ev_after_first"]
+        S["chunks"].append([round((now - t_send) * 1000, 2), got, cum, chan])
+
+
+def _reasoning_tokens_from_chunks(chunks):
+    """Exact reasoning-token count when every text chunk carried a cumulative usage (continuous usage)."""
+    if not chunks or any(c[2] < 0 for c in chunks):
+        return None
+    prev, n = 0, 0
+    for _, _, cum, chan in chunks:
+        if chan == "r":
+            n += cum - prev
+        elif "r" in chan:      # a chunk that crosses the reasoning/content boundary: ambiguous
+            return None
+        prev = cum
+    return n
+
+"""Multi-turn agent workload (`run --mode agent`): conversations whose every request extends the previous one.
+
+The frozen set (prompts/speedbench-agent-v1.json) holds 8 conversations of 4-8 requests. Request t of a
+conversation = the system message + the task + the first t-1 turns, where a turn is a FROZEN assistant reply (text,
+often with a tool call) followed by the next tool result or user message. Every request after the first therefore
+starts with the previous request's prompt, which the engine's prefix cache can serve; only the new suffix (the
+frozen reply and the new message) must be prefilled.
+
+Why frozen replies: if the model's own replies were fed back, every engine and every lever would produce a different
+history, so the prompts (and their lengths) of later turns would differ between arms and could not be paired. With
+the history frozen, request t is the same prompt in every arm and run; only the generation of the request itself is
+measured. The cost: the engine's cache holds its own generated tokens, not the frozen reply, so the reply is part of
+the new suffix here, while a real agent loop may find it cached (engines that cache generated tokens).
+
+Cache isolation (`--isolate`): an arm must not find a prompt in the cache because the other arm (or an earlier run)
+already sent it, so every conversation gets a salt per run, arm, repeat and seed:
+  text   (default) a first line "Session: <salt>" in the system message. Works on every engine; the prompt text
+         differs between arms, so T=0 outputs differ even for identical configurations (no OUTPUT IDENTITY, and
+         decode tok/s carries trajectory luck like any trajectory-changing lever).
+  field  the request field `cache_salt` (vLLM); the text is identical in both arms. The run checks that turn 1
+         is not served from the cache (when the engine reports cached tokens) and warns otherwise.
+  none   no isolation: only for arms on separate, freshly started servers.
+"""
+import hashlib
+import json
+import os
+
+from . import prompts as P
+
+DEFAULT_SET = os.path.join(P.PKG, "..", "prompts", "speedbench-agent-v1.json")
+MODES = ("agent", "agent-quick")
+
+
+def load(path=None):
+    path = path or DEFAULT_SET
+    with open(path, "rb") as f:
+        raw = f.read()
+    return json.loads(raw.decode("utf-8")), hashlib.sha256(raw).hexdigest()
+
+
+def conversations(body, mode, skip_tools=False):
+    out = []
+    for c in body["conversations"]:
+        if mode == "agent-quick" and not c.get("quick"):
+            continue
+        if skip_tools and c.get("tools"):
+            continue
+        n = 1 + len(c["turns"])
+        if mode == "agent-quick":
+            n = min(n, body.get("quick_turns", 4))
+        out.append((c, n))
+    return out
+
+
+def request_messages(body, conv, turn, salt_line=None):
+    """messages of request `turn` (1-based) of a conversation"""
+    system = body["system"] if salt_line is None else salt_line + "\n\n" + body["system"]
+    msgs = [{"role": "system", "content": system}] + [dict(m) for m in conv["messages"]]
+    for t in conv["turns"][:turn - 1]:
+        msgs.append(t["assistant"])
+        msgs.extend(t["next"])
+    return msgs
+
+
+def plan(body, a):
+    """jobs: repeats x conversations x turns x seeds, in conversation order (turn t right after turn t-1)"""
+    seeds = [None] if a.temperature == 0 else [int(s) for s in a.seeds.split(",")]
+    jobs = []
+    for rep in range(a.repeats):
+        for conv, n in conversations(body, a.mode, a.skip_tools):
+            for t in range(1, n + 1):
+                for s in seeds:
+                    pid = "%s@t%d" % (conv["id"], t)
+                    jobs.append({"prompt": {"id": pid, "category": "t%d" % t, "conv": conv["id"], "turn": t},
+                                 "seed": s, "variant": 0, "repeat": rep, "kind": "measure",
+                                 "agent": {"conv": conv, "turn": t}})
+    return jobs
+
+
+def salt(nonce, arm_label, conv_id, repeat, seed):
+    return hashlib.sha256(("%s|%s|%s|%s|%s" % (nonce, arm_label, conv_id, repeat, seed)).encode()).hexdigest()[:16]
+
+
+def materialize(body, job, arm, a):
+    """the prompt of an agent job as sent by one arm (salted per --isolate)"""
+    conv, t = job["agent"]["conv"], job["agent"]["turn"]
+    s = salt(a.agent_nonce, arm.label, conv["id"], job["repeat"], job["seed"])
+    p = {"id": job["prompt"]["id"], "category": job["prompt"]["category"]}
+    p["messages"] = request_messages(body, conv, t, "Session: %s" % s if a.isolate == "text" else None)
+    if a.isolate == "field":
+        p["cache_salt"] = s
+    if conv.get("tools"):
+        p["tools"] = body["tools"]
+    return p
+
+
+def probe_prompts(body, a):
+    """turn-1 prompts for the capability/tool probe in the warm-up (salted, never reused)"""
+    out = []
+    for conv, _ in conversations(body, a.mode, a.skip_tools):
+        p = {"id": "probe", "category": "probe",
+             "messages": request_messages(body, conv, 1, "Session: probe-%s" % a.agent_nonce)}
+        if conv.get("tools"):
+            p["tools"] = body["tools"]
+        out.append(p)
+    return out
+
+
+CACHE_FLAGS = ("start vLLM or gr8 with --enable-prompt-tokens-details, SGLang with --enable-cache-report, or run "
+               "with --metrics where /metrics exports cached prompt tokens")
+
+
+TURN1_MISS_TOKENS, TURN1_MISS_FRAC = 64, 0.02     # a first turn "misses" if at most this much was served cached
+
+
+def summarize(recs, isolate=None):
+    """per turn index: TTFT, prompt / cached / new tokens, cache hit vs an ideal cache (the previous request's
+    prompt), decode tok/s and end-to-end turn latency; and the same over cached turns (t >= 2)"""
+    meas = [r for r in recs if r.get("kind") == "measure" and r.get("ok") and r.get("turn")]
+    chains = {}
+    for r in meas:
+        chains.setdefault((r["conv"], r["repeat"], r.get("seed")), {})[r["turn"]] = r
+    rows = []
+    for ch in chains.values():
+        for t, r in ch.items():
+            prev = ch.get(t - 1)
+            cached = r.get("cached_tokens")
+            if cached is None and (r.get("spec") or {}).get("cached_tokens") is not None:
+                cached = r["spec"]["cached_tokens"]       # /metrics delta (c1: this request only)
+            row = {"turn": t, "conv": r["conv"], "ttft_s": r.get("ttft_s"), "total_s": r.get("total_s"), "prompt": r.get("prompt_tokens"),
+                   "cached": cached, "tok_s": r.get("tok_s") if r.get("valid_decode") else None,
+                   "ideal": prev.get("prompt_tokens") if prev and t > 1 else 0}
+            if row["prompt"] is not None and cached is not None:
+                row["new"] = row["prompt"] - cached
+            rows.append(row)
+
+    def med(v, nd=3):
+        v = sorted(x for x in v if x is not None)
+        if not v:
+            return None
+        m = len(v) // 2
+        x = round(v[m] if len(v) % 2 else (v[m - 1] + v[m]) / 2, nd)
+        return int(x) if nd == 0 else x
+
+    def block(rs):
+        out = {"n": len(rs), "median_ttft_ms": med([r["ttft_s"] * 1000 for r in rs if r["ttft_s"] is not None], 1),
+               "median_e2e_s": med([r["total_s"] for r in rs]), "median_prompt_tokens": med([r["prompt"] for r in rs], 0),
+               "median_cached_tokens": med([r["cached"] for r in rs], 0),
+               "median_new_tokens": med([r.get("new") for r in rs], 0),
+               "median_tok_s": med([r["tok_s"] for r in rs], 2)}
+        hit = [(r["cached"], r["ideal"]) for r in rs if r["cached"] is not None and r["ideal"]]
+        if hit:
+            out["cache_hit_vs_ideal"] = round(sum(c for c, _ in hit) / sum(i for _, i in hit), 4)
+        cr = [(r["cached"], r["prompt"]) for r in rs if r["cached"] is not None and r["prompt"]]
+        if cr:
+            out["cached_frac_of_prompt"] = round(sum(c for c, _ in cr) / sum(p for _, p in cr), 4)
+        nt = [(r["new"], r["ttft_s"]) for r in rs if r.get("new") and r["ttft_s"]]
+        if nt:
+            out["median_new_tok_per_s_prefill"] = med([n / t for n, t in nt], 1)
+        return out
+    out = {"per_turn": {}, "reports_cached_tokens": any(r["cached"] is not None for r in rows)}
+    for t in sorted({r["turn"] for r in rows}):
+        out["per_turn"]["t%d" % t] = block([r for r in rows if r["turn"] == t])
+    out["cold"] = block([r for r in rows if r["turn"] == 1])
+    out["cached"] = block([r for r in rows if r["turn"] > 1])
+    # isolation evidence per conversation: every conversation's first turn must miss the cache (an average would
+    # hide one fully contaminated conversation among clean ones)
+    t1 = [r for r in rows if r["turn"] == 1]
+    known = [r for r in t1 if r["cached"] is not None and r["prompt"]]
+    # every conversation of the run, including those whose first turn failed (a failed turn is no evidence)
+    convs = sorted({r["conv"] for r in recs if r.get("kind") == "measure" and r.get("conv")})
+    if known:
+        out["turn1_cached_frac"] = round(sum(r["cached"] for r in known) / sum(r["prompt"] for r in known), 4)
+    hit = sorted({r["conv"] for r in known if r["cached"] > max(TURN1_MISS_TOKENS, TURN1_MISS_FRAC * r["prompt"])})
+    unknown = sorted(set(convs) - {r["conv"] for r in known})
+    if hit:
+        out["warning"] = ("turn 1 was served from the prefix cache in %s: the cache isolation did not work there "
+                          "(with --isolate field the engine may ignore cache_salt; use --isolate text)" % ", ".join(hit))
+        out["isolation"] = "FAILED in %d of %d conversations: %s" % (len(hit), len(convs), ", ".join(hit))
+    elif unknown:
+        # without cached-token counts nothing shows whether an arm reused the other arm's cache
+        out["isolation"] = ("UNVERIFIED for %s: no successful first turn with cached-token counts (a failed first "
+                            "turn is no evidence; for missing counts: %s)" % (
+                                "all conversations" if not known else ", ".join(unknown), CACHE_FLAGS))
+    else:
+        out["isolation"] = "verified: turn 1 missed the cache in every conversation (%d)" % len(convs)
+    if isolate == "none":
+        out["isolation"] = "not isolated (--isolate none); " + out["isolation"]
+    return out
+
+"""Engine counters for the speed decomposition: tok/s = tokens per step x steps per second.
+
+Three sources, best first:
+1. per-request fields in the response (exact per request, valid at any concurrency):
+   SGLang `sglext.spec_tokens_details` (request field `return_spec_tokens_details: true`): spec_verify_ct = engine
+   steps of this request, spec_num_proposed_drafts / spec_num_correct_drafts = draft / accepted tokens;
+   `usage.step_stats` (the per-request field proposed for gr8 in docs/gr8-step-counters-proposal.md).
+2. Prometheus `/metrics` scraped before and after a request (c1) or a block of requests (c>1); the delta is
+   attributed to that request or block. vLLM and gr8 export vLLM's names; SGLang its own `sglang:` names.
+3. stream events (one SSE event per engine step): only where the server really sends one event per step.
+
+What each engine exposes (read from the engines' sources, see README "Engine counters"):
+- gr8 (S2 serve, g6front-rs/src/metrics.rs + frontend/g6s2shim.py): per-request rounds, draft tokens and
+  accepted tokens are added to the vllm:spec_decode_* counters when the request ENDS (the engine's "m" line);
+  vllm:request_decode_time_seconds_sum (first token -> end, measured by the shim) likewise at the end. No
+  per-request field in the response, no engine-wide (batched) step counter, no per-step timing.
+- vLLM v1: vllm:spec_decode_* counters per step (num_drafts counts a request's steps that had drafts),
+  vllm:iteration_tokens_total histogram (count = iterations that produced outputs; outputless chunked-prefill
+  iterations are not counted, so it is a lower bound on engine steps), request decode/prefill time histograms,
+  TTFT and inter-token latency.
+- SGLang: per-request sglext.spec_tokens_details (above); /metrics generation/prompt/cached token counters and
+  TTFT/ITL histograms; spec acceptance only as a gauge (useless for deltas).
+"""
+import re
+
+from . import client
+
+# canonical name -> metric names that carry it (first present wins); all are counters (or histogram _sum/_count)
+COUNTERS = {
+    "spec_steps": ["vllm:spec_decode_num_drafts_total"],
+    "draft_tokens": ["vllm:spec_decode_num_draft_tokens_total"],
+    "accepted": ["vllm:spec_decode_num_accepted_tokens_total"],
+    "iterations": ["vllm:iteration_tokens_total_count"],
+    "iteration_tokens": ["vllm:iteration_tokens_total_sum"],
+    "gen_tokens": ["vllm:generation_tokens_total", "sglang:generation_tokens_total"],
+    "prompt_tokens": ["vllm:prompt_tokens_total", "sglang:prompt_tokens_total"],
+    "cached_tokens": ["vllm:prompt_tokens_cached_total", "sglang:cached_tokens_total"],
+    "prefix_queries": ["vllm:prefix_cache_queries_total"],
+    "prefix_hits": ["vllm:prefix_cache_hits_total"],
+    "decode_s": ["vllm:request_decode_time_seconds_sum"],
+    "prefill_s": ["vllm:request_prefill_time_seconds_sum"],
+    "finished": ["vllm:request_generation_tokens_count", "vllm:request_decode_time_seconds_count",
+                 "sglang:num_requests_total"],
+    "ttft_s": ["vllm:time_to_first_token_seconds_sum", "sglang:time_to_first_token_seconds_sum"],
+    "ttft_n": ["vllm:time_to_first_token_seconds_count", "sglang:time_to_first_token_seconds_count"],
+    "itl_s": ["vllm:inter_token_latency_seconds_sum", "sglang:inter_token_latency_seconds_sum"],
+    "itl_n": ["vllm:inter_token_latency_seconds_count", "sglang:inter_token_latency_seconds_count"],
+    # proposed for gr8 (docs/gr8-step-counters-proposal.md): engine-wide batched decode rounds
+    "engine_steps": ["g6:s2_rounds_total", "g6:s2_steps_total"],
+    "engine_step_s": ["g6:s2_round_seconds_total", "g6:s2_step_seconds_total"],
+    "engine_step_sessions": ["g6:s2_round_sessions_total", "g6:s2_step_sessions_total"],
+}
+GAUGES = {"running": ["vllm:num_requests_running", "sglang:num_running_reqs"],
+          "sglang_accept_length": ["sglang:spec_accept_length"]}
+# accumulate only at request end on gr8 (a scrape during a request does not see it yet)
+AT_END = {"gr8": ("spec_steps", "draft_tokens", "accepted", "decode_s", "prefill_s", "finished")}
+
+_LINE = re.compile(r"^([A-Za-z_:][A-Za-z0-9_:]*)(\{[^}]*\})?\s+(\S+)")
+
+
+def parse_prometheus(text):
+    """{metric name: value summed over label sets}; histogram buckets are skipped"""
+    out = {}
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        m = _LINE.match(line)
+        if not m or m.group(1).endswith("_bucket"):
+            continue
+        try:
+            v = float(m.group(3))
+        except ValueError:
+            continue
+        out[m.group(1)] = out.get(m.group(1), 0.0) + v
+    return out
+
+
+def canonical(raw):
+    out = {}
+    for table in (COUNTERS, GAUGES):
+        for k, names in table.items():
+            for n in names:
+                if n in raw:
+                    out[k] = raw[n]
+                    break
+    return out
+
+
+def scrape(url, headers=None, timeout=5):
+    """canonical counters from url/metrics, or None (no endpoint, error, or nothing we know)"""
+    try:
+        text = client.http_text(url.rstrip("/") + "/metrics", timeout=timeout, headers=headers)
+    except Exception:  # noqa: BLE001 - metrics are optional
+        return None
+    return canonical(parse_prometheus(text)) or None
+
+
+def delta(before, after):
+    if not before or not after:
+        return None
+    out = {}
+    for k, v in after.items():
+        if k in COUNTERS and k in before:
+            out[k] = v - before[k]
+        elif k in GAUGES:
+            out[k] = v
+    return out or None
+
+
+def detect(meta, counters=None):
+    """engine name from /v1/models owned_by, the metric families, or the Server header"""
+    try:
+        owner = (meta.get("models") or {}).get("data")[0].get("owned_by") or ""
+    except (AttributeError, IndexError, TypeError):
+        owner = ""
+    owner = owner.lower()
+    for name in ("gr8", "vllm", "sglang", "llama"):
+        if name in owner:
+            return "llama.cpp" if name == "llama" else name
+    srv = (meta.get("server_header") or "").lower()
+    if "llama" in srv:
+        return "llama.cpp"
+    if counters:
+        if any(k.startswith("engine_") for k in counters):
+            return "gr8"
+        if "iterations" in counters:
+            return "vllm"
+        if "sglang_accept_length" in counters:
+            return "sglang"
+    return "unknown"
+
+
+def engine_version(meta):
+    """best-effort version string from /version (vLLM), /server_info or /get_model_info (SGLang)"""
+    for path in ("/version", "/server_info", "/get_server_info"):
+        v = meta.get(path)
+        if isinstance(v, dict):
+            for k in ("version", "sglang_version", "vllm_version"):
+                if v.get(k):
+                    return str(v[k])
+    return None
+
+
+def per_request(extras):
+    """canonical per-request counters from response fields (SGLang sglext, proposed gr8 usage.step_stats)"""
+    if not extras:
+        return None
+    st = extras.get("step_stats")
+    if isinstance(st, dict) and st.get("steps"):
+        out = {"spec_steps": st["steps"], "source": "response"}
+        for a, b in (("draft_tokens", "draft_tokens"), ("accepted", "accepted_tokens"), ("decode_s", "decode_s"),
+                     ("prefill_s", "prefill_s")):
+            if st.get(b) is not None:
+                out[a] = st[b]
+        return out
+    det = (extras.get("sglext") or {}).get("spec_tokens_details") if isinstance(extras.get("sglext"), dict) else None
+    if isinstance(det, dict) and det.get("spec_verify_ct"):
+        out = {"spec_steps": det["spec_verify_ct"], "source": "response"}
+        if det.get("spec_num_proposed_drafts") is not None:
+            out["draft_tokens"] = det["spec_num_proposed_drafts"]
+        if det.get("spec_num_correct_drafts") is not None:
+            out["accepted"] = det["spec_num_correct_drafts"]
+        return out
+    return None
+
+
+def steps_of(spec):
+    """engine decode steps of one request (c1) from a canonical delta or per-request fields: the speculative
+    verify rounds. Without a drafter every step makes one token and the decomposition is trivial (None)."""
+    if not spec:
+        return None
+    return spec.get("spec_steps") or None
+
+"""Optional power sampling (`--power-cmd`): energy per output token and tokens per joule.
+
+Each source is a shell command that keeps running and prints one power reading in watts per line, e.g.
+
+  nvidia-smi -i 0 --query-gpu=power.draw --format=csv,noheader,nounits -lms 200      (local GPU 0)
+  ssh node2 nvidia-smi -i 0 --query-gpu=power.draw --format=csv,noheader,nounits -lms 200
+  my-wall-meter --watts --interval 0.2                                                 (any watts-per-line tool)
+
+Several sources are summed (one per GPU or node of a multi-node server). A line's reading is the sum of the numbers
+on it ("N/A" and other non-numeric lines are skipped and counted), so a line must contain watt values only. Lines
+are timestamped on arrival with the client's clock (the same clock as the request timings); readings are
+interpolated linearly between samples and integrated over each request's time windows. Alignment is therefore
+good to about one sampling interval plus the transport delay (ssh), and a single short request's energy is noisy;
+aggregates over many requests are not. Local commands run under a pseudo-terminal so that line-buffered output
+arrives promptly; a source whose lines arrive in bursts is flagged (`buffered_frac`).
+
+What the number means depends on the source: GPU-reported power (nvidia-smi power.draw) covers the GPU board
+only (on unified-memory systems such as GB10, what the driver attributes to the GPU), not the CPU, memory, network,
+fans or power-supply losses of the rest of the system. Only a wall-power meter measures the whole system; declare
+it with `--power-kind wall`. Polling the GPU driver can itself cost a little speed: compare speed only between
+runs that sampled power the same way.
+"""
+import bisect
+import os
+import re
+import shlex
+import signal
+import statistics
+import subprocess
+import threading
+import time
+
+_NUM = re.compile(r"[-+]?\d+(?:\.\d+)?")
+
+
+def parse_line(line):
+    """watts on one line (sum of its numbers), or None"""
+    s = line.strip()
+    if not s or "N/A" in s.upper():
+        return None
+    nums = _NUM.findall(s)
+    if not nums:
+        return None
+    return sum(float(x) for x in nums)
+
+
+class Source:
+    def __init__(self, cmd, clock):
+        self.cmd, self.clock = cmd, clock
+        self.t, self.w = [], []
+        self.skipped = 0
+        self.error = None
+        self.proc = None
+        self.thread = None
+        self.lock = threading.Lock()
+
+    def start(self):
+        master = None
+        try:
+            import pty
+            master, slave = pty.openpty()
+            out = slave
+        except (ImportError, OSError):
+            out = subprocess.PIPE
+        try:
+            self.proc = subprocess.Popen(self.cmd, shell=True, stdout=out, stderr=subprocess.DEVNULL,
+                                         stdin=subprocess.DEVNULL, start_new_session=True)
+        except OSError as e:
+            self.error = "could not start: %r" % (e,)
+            return
+        if master is not None:
+            os.close(slave)
+            self.thread = threading.Thread(target=self._read_fd, args=(master,), daemon=True)
+        else:
+            self.thread = threading.Thread(target=self._read_pipe, daemon=True)
+        self.thread.start()
+
+    def _add(self, line):
+        v = parse_line(line)
+        now = self.clock()
+        with self.lock:
+            if v is None:
+                self.skipped += 1
+            else:
+                self.t.append(now)
+                self.w.append(v)
+
+    def _read_fd(self, fd):
+        buf = b""
+        try:
+            while True:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:          # EIO when the child closes the terminal
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    self._add(line.decode(errors="replace"))
+        finally:
+            os.close(fd)
+
+    def _read_pipe(self):
+        for line in self.proc.stdout:
+            self._add(line.decode(errors="replace"))
+
+    def stop(self):
+        if self.proc is None:
+            return
+        if self.proc.poll() is not None and not self.t:
+            self.error = "exited with code %s before printing a reading" % self.proc.returncode
+        try:
+            os.killpg(self.proc.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        try:
+            self.proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        if self.thread:
+            self.thread.join(timeout=2)
+
+    def snapshot(self):
+        with self.lock:
+            return list(self.t), list(self.w)
+
+
+def integrate(t, w, t0, t1, max_gap):
+    """joules of a piecewise-linear power trace over [t0, t1]; None if the trace does not cover the window"""
+    if not t or t1 <= t0:
+        return None
+    if t[0] > t0 + max_gap or t[-1] < t1 - max_gap:
+        return None
+    # every gap between consecutive readings that touches the window (including the readings just before t0 and
+    # just after t1) must be short: a source that stalled and resumed leaves no evidence inside the gap
+    i0 = max(0, bisect.bisect_right(t, t0) - 1)
+    i1 = min(len(t) - 1, bisect.bisect_left(t, t1))
+    if any(t[k + 1] - t[k] > max_gap for k in range(i0, i1)):
+        return None
+
+    def at(x):
+        i = bisect.bisect_left(t, x)
+        if i <= 0:
+            return w[0]
+        if i >= len(t):
+            return w[-1]
+        ta, tb = t[i - 1], t[i]
+        return w[i - 1] + (w[i] - w[i - 1]) * (x - ta) / (tb - ta) if tb > ta else w[i]
+    lo, hi = bisect.bisect_right(t, t0), bisect.bisect_left(t, t1)
+    xs = [t0] + t[lo:hi] + [t1]
+    vs = [at(t0)] + w[lo:hi] + [at(t1)]
+    return sum((xs[k + 1] - xs[k]) * (vs[k] + vs[k + 1]) / 2 for k in range(len(xs) - 1))
+
+
+class Sampler:
+    """all sources of one run; times are seconds of `clock` (time.perf_counter, like the request timings)"""
+
+    def __init__(self, cmds, kind="gpu", clock=time.perf_counter):
+        self.kind = kind
+        self.clock = clock
+        self.sources = [Source(c, clock) for c in cmds]
+        self.origin = clock()
+
+    def start(self, wait_s=10.0):
+        for s in self.sources:
+            s.start()
+        deadline = self.clock() + wait_s          # wait for the first reading of every source (ssh may be slow)
+        while self.clock() < deadline:
+            if all(s.snapshot()[0] or s.error or (s.proc and s.proc.poll() is not None) for s in self.sources):
+                break
+            time.sleep(0.05)
+        missing = [s.cmd for s in self.sources if not s.snapshot()[0]]
+        if missing:
+            self.stop()
+            raise SystemExit("power source(s) printed no reading within %.0f s: %s" % (wait_s, missing))
+
+    def stop(self):
+        for s in self.sources:
+            s.stop()
+
+    def max_gap(self, t):
+        if len(t) < 3:
+            return 2.0
+        return max(1.0, 5 * statistics.median(b - a for a, b in zip(t, t[1:])))
+
+    def energy(self, t0, t1):
+        """joules summed over the sources, or None if any source does not cover [t0, t1]"""
+        tot = 0.0
+        for s in self.sources:
+            t, w = s.snapshot()
+            e = integrate(t, w, t0, t1, self.max_gap(t))
+            if e is None:
+                return None
+            tot += e
+        return tot
+
+    def mean_power(self, t0, t1):
+        e = self.energy(t0, t1)
+        return None if e is None or t1 <= t0 else e / (t1 - t0)
+
+    def describe(self, keep_samples=True):
+        out = {"kind": self.kind, "sources": []}
+        for s in self.sources:
+            t, w = s.snapshot()
+            gaps = [b - a for a, b in zip(t, t[1:])]
+            d = {"cmd": s.cmd, "n": len(t), "skipped_lines": s.skipped, "error": s.error,
+                 "mean_w": round(statistics.fmean(w), 2) if w else None,
+                 "median_interval_ms": round(statistics.median(gaps) * 1000, 1) if gaps else None,
+                 # lines that arrive almost together were buffered by the command: their timestamps are wrong
+                 "buffered_frac": round(sum(g < 0.005 for g in gaps) / len(gaps), 3) if gaps else None}
+            if keep_samples:
+                d["samples"] = [[round(x - self.origin, 3), round(y, 2)] for x, y in zip(t, w)]
+            out["sources"].append(d)
+        warn = [d["cmd"] for d in out["sources"] if (d["buffered_frac"] or 0) > 0.2]
+        if warn:
+            out["warning"] = ("readings arrive in bursts (output buffered by the command): timestamps are unreliable "
+                              "for %s; make the command line-buffered (e.g. `stdbuf -oL`, or `ssh -tt`)" % warn)
+        return out
+
+
+def add_args(ap):
+    g = ap.add_argument_group("energy (optional; off unless --power-cmd is given)")
+    g.add_argument("--power-cmd", action="append", default=[],
+                   help="shell command printing watts per line, repeat for several GPUs/nodes (summed), e.g. "
+                        + shlex.quote("nvidia-smi -i 0 --query-gpu=power.draw --format=csv,noheader,nounits -lms 200"))
+    g.add_argument("--power-kind", choices=["gpu", "wall", "other"], default="gpu",
+                   help="what the sources measure: gpu (board power only, the default) or wall (whole system)")
+    g.add_argument("--power-idle", type=float, default=5.0,
+                   help="seconds of idle power measured after the warm-up (0 = none)")
+    g.add_argument("--power-no-samples", action="store_true", help="do not store the raw samples in the result")
+    return g
+
+
+def start(a):
+    """a started Sampler, or None when power sampling is off"""
+    if not getattr(a, "power_cmd", None):
+        return None
+    s = Sampler(a.power_cmd, a.power_kind)
+    s.start()
+    return s
+
+
+def idle(sampler, seconds):
+    if not sampler or not seconds:
+        return None
+    t0 = sampler.clock()
+    time.sleep(seconds)
+    w = sampler.mean_power(t0, sampler.clock())
+    return None if w is None else round(w, 2)
+
+
+NOTE = {"gpu": "GPU-reported power: excludes CPU, memory, network, fans and power-supply losses of the rest of the "
+               "system (not wall power)",
+        "wall": "wall power of the measured system (as declared by the operator)",
+        "other": "power as measured by the operator's sources (see the commands)"}
+
+
+def annotate(recs, sampler, origin=None):
+    """add per-request energy (c1 runs: requests do not overlap) from t_send_rel/ttft/decode windows"""
+    origin = sampler.origin if origin is None else origin
+    for r in recs:
+        ts = r.get("t_send_rel")
+        if ts is None or not r.get("ok"):
+            continue
+        t0 = origin + ts
+        e = sampler.energy(t0, t0 + r["total_s"])
+        if e is not None:
+            r["energy_j"] = round(e, 3)
+            if r.get("completion_tokens"):
+                r["j_per_tok_request"] = round(e / r["completion_tokens"], 5)
+        if r.get("ttft_s") is not None and r.get("decode_s"):
+            ed = sampler.energy(t0 + r["ttft_s"], t0 + r["ttft_s"] + r["decode_s"])
+            if ed is not None and r.get("decode_tokens"):
+                r["decode_energy_j"] = round(ed, 3)
+                r["j_per_tok"] = ed / r["decode_tokens"]
+
+
+def summarize(recs, idle_w=None):
+    """aggregate J/token and tok/J over requests (sum of energy / sum of tokens)"""
+    rs = [r for r in recs if r.get("decode_energy_j") is not None and r.get("valid_decode")]
+    if not rs:
+        return None
+    ej = sum(r["decode_energy_j"] for r in rs)
+    tok = sum(r["decode_tokens"] for r in rs)
+    dt = sum(r["decode_s"] for r in rs)
+    out = {"n": len(rs), "decode_j_per_tok": round(ej / tok, 5), "decode_tok_per_j": round(tok / ej, 4),
+           "decode_mean_w": round(ej / dt, 2) if dt else None}
+    rq = [r for r in rs if r.get("energy_j") is not None]
+    if rq:
+        out["request_j_per_tok"] = round(sum(r["energy_j"] for r in rq) / sum(r["completion_tokens"] for r in rq), 5)
+    if idle_w is not None and dt:
+        dyn = ej - idle_w * dt
+        out["decode_j_per_tok_above_idle"] = round(dyn / tok, 5)
+    return out

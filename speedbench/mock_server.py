@@ -493,12 +493,17 @@ def parser():
     return ap
 
 
+class MockServer(ThreadingHTTPServer):
+    # A full C64 wave can connect before the first handler starts.
+    request_queue_size = 128
+
+
 def serve(argv=None, ready=None):
     global SIM, GUARD
     a = parser().parse_args(argv)
     SIM = Sim(a)
     GUARD = _load_guard()
-    srv = ThreadingHTTPServer((a.host, a.port), H)
+    srv = MockServer((a.host, a.port), H)
     srv.daemon_threads = True
     if ready is not None:
         ready.append(srv)

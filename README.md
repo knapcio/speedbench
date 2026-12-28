@@ -13,6 +13,10 @@ Python 3 standard library only; run the commands from the repository root. How i
 [DESIGN.md](DESIGN.md).
 
 ```
+# One short run for decode, concurrency and prefill
+python3 -m speedbench run --mode balanced --url http://127.0.0.1:8199 --out balanced.json
+python3 -m speedbench report balanced.json
+
 # A/B: both arms interleaved in ONE session (the only design that resolves ~1 % effects; see "Sessions")
 python3 -m speedbench run --arm A=http://127.0.0.1:8100 --arm B=http://127.0.0.1:8100,extra='{"...": 1}' \
         --metrics --out ab-                                                      # decode, ~19 min (2 x full)
@@ -33,6 +37,7 @@ python3 -m speedbench registry table --readme README.md                         
 | command | what | runtime per arm (~40 tok/s decode, ~1.3K tok/s prefill) | use |
 |---|---|---|---|
 | `run --mode full`, two arms interleaved | 73 prompts x 256 tokens, c1 | ~9-10 min (+~6 s warm-up prefill) | **publishable** A/B verdict on decode tok/s (with zero dropped prompts); with `--preregister step` also on step time |
+| [`run --mode balanced`](#balanced) | 18 prompts × 96 tokens, matched c1/c4/c8, fresh 8K and 32K prefill, separate tool checks | ~2 min on the mock | **screening** |
 | `run --mode quick` | fixed 30-prompt subset x 160 tokens | ~2.5-3 min | **screening** (verdicts labelled SCREEN ONLY) |
 | `run --mode agent`, two arms interleaved | 8 conversations, 48 requests x 160 tokens, prefix cache | ~4.5-5 min (mock: 4.8 min) | TTFT of cached turns and turn latency: **publishable** with zero dropped turns, for effects consistent across conversations (history frozen, no luck; CI over 8 conversations); decode tok/s: indicative |
 | `run --mode agent-quick` | 4 conversations x 4 turns | ~1.5-2 min (mock: 1.8 min) | **screening** |
@@ -49,7 +54,7 @@ python3 -m speedbench registry table --readme README.md                         
 (prompt, seed) pair was dropped because an output failed, was too short or could not be timed, the verdict is
 labelled NOT PUBLISHABLE (descriptive only; the numbers and the drop count are still printed), in every mode; "screening" means a quick filter for candidates that must be
 confirmed with a publishable design. Runtimes are estimates from published TP4 numbers of GLM-5.3 on gr8 on 4x DGX
-Spark, except the agent modes, which were also measured on the mock server tuned to that speed (34 tok/s decode,
+Spark, except balanced (measured below) and the agent modes, which were also measured on the mock server tuned to that speed (34 tok/s decode,
 1.3K tok/s prefill); every result file records its own `elapsed_s`. The warm-up of every mode includes one cold
 8K-token prefill (~6 s; `--warmup-prefill 0` removes it).
 
@@ -344,6 +349,84 @@ accepts the top-level field (`--effort-field top` or `both`); it takes precedenc
   fails loudly (throughput is never estimated from characters).
 - If the server rejects `stream_options.continuous_usage_stats`, the run detects it on the probe request and
   continues without it.
+
+## Balanced
+
+Start with `run --mode balanced` when you want to check one build in a short session.
+For a smaller model context or a slower endpoint, try the second command.
+
+```sh
+python3 -m speedbench run --url URL --mode balanced --out balanced.json
+python3 -m speedbench run --url URL --mode balanced --levels 4 --contexts 8k --max-tokens 64 --out short.json
+```
+
+| Phase | Work per endpoint at defaults | What to read |
+|---|---|---|
+| Single stream | First three prompts without a tools array in each of six categories of `speedbench-v1`, 96 output tokens each at most, plus two sentinels | Geometric mean over valid prompts, TTFT and drift |
+| Concurrent requests | Replay the same eight short prompts in two waves of four, then one wave of eight | Block tok/s, speedup over the matched c1 subset, aggregate decode, per-stream median, TTFT median and p90 |
+| Fresh prefill | Technical prose at 8K, mixed code, documentation and chat at 32K, up to four output tokens | Actual input tokens, cache hits, full TTFT and effective input tok/s |
+| Tool calls | Two separate requests with tool history, unless `--skip-tools` | TTFT, total time, tokens, events and whether the returned calls parse |
+
+The frozen [balanced-v1 workload](speedbench/workload.py) uses the original file order.
+The main decode sample covers prose, code, structured output, multilingual requests, long context and
+text-only agent tasks. Tool probes run after the measurements. A parsed call has a declared name and
+a JSON object for arguments. Speedbench never executes it. A model can exhaust its token budget before
+making a call. Check the finish reason, especially with reasoning enabled.
+
+**Up to 64 simultaneous requests.** Choose any subset of 2,4,8,16,32,64 with `--levels`.
+The c1 baseline runs automatically. For a short check at the maximum load, use the first command.
+For a scaling curve, use the second. Both cap answers at 64 tokens and keep one 8K prefill probe.
+
+```sh
+python3 -m speedbench run --url URL --mode balanced --levels 64 --contexts 8k --max-tokens 64 --out c64.json
+python3 -m speedbench run --url URL --mode balanced --levels 4,8,16,32,64 --contexts 8k --max-tokens 64 --out curve.json
+```
+
+The pool contains 64 different tasks, 16 each for prose, code, structured output and multilingual
+requests. Each group of four covers all four categories. At c2, c4 and c8 the client replays the
+same eight single-stream tasks in waves of two, four or eight. At c16, c32 and c64 it launches one
+wave with the first 16, 32 or 64 tasks. Only the original eight enter the output hash check.
+The report gives speedup over c1 only for levels with exactly the same eight tasks.
+
+**Reading concurrency.** Each wave gets a separate one-token priming pass before the synchronized
+start. Servers can still evict prefixes or reuse earlier completions. The JSON retains reported cache
+counts and priming failures. Block throughput divides all completion tokens by the sum of wave times
+from first send to last finish, including queueing and TTFT. Aggregate decode divides the sum of timed
+decode tokens by the sum of wave spans from earliest first text to latest last text. A failed request
+or prime withholds both totals. Short answers count towards block throughput. Aggregate decode
+requires all answers to qualify. Per-stream medians use valid decodes only.
+
+The table reports peak requests in flight, plus peak and mean overlapping text streams measured
+at the client. Mean overlap divides the sum of individual decode durations by the sum of wave spans.
+Queueing, prefill and early finishes can all reduce overlap. See `launch_ms_by_wave` for the spread
+between the first and last send. GPU batch size requires server telemetry.
+
+**Reading decode.** A balanced decode needs a successful prime, at least 32 timed tokens, six text
+events and one millisecond of decode time. Returned tool calls are excluded. The report counts
+reasoning-only streams and early stops. For comparable runs keep the token cap, thinking mode,
+sampling and cache policy fixed. Use `--thinking` to record the served setting. It does not configure
+the server. The manifest hash covers the 18 prompts, the wave pool and the separate tool checks.
+
+**Reading prefill.** Each prompt starts with a fresh random reference. The client sizes documents via
+`/tokenize` when available and uses the long warm-up to estimate characters per token otherwise.
+Up to 8K, the text consists of technical prose from the speedbench 0.3 README and design record.
+Larger sizes interleave that material with frozen Python source from the same release and transcripts
+from the bundled agent set. Actual token counts depend on the tokenizer. Sizes above the frozen corpus
+or a known model limit may be skipped. Each row records a corpus hash.
+
+Effective prefill is (actual input tokens minus reported cache hits) / full TTFT. It includes transport,
+queueing and first-token work. A `?` means cache reporting was unavailable and the rate assumes no hits.
+The client withholds the rate if reported hits exceed 2% of the prompt. The default 8K warm-up leaves
+any first-use cost at 32K visible. Both input length and content change between the two probes.
+
+**Time and scope.** Allow about two minutes per endpoint on a local mock configured with
+`mock --step-ms 50 --batch-cost 0.2 --prefill-ms-per-1k 750 --prefill-quad 0 --early-eos 0`.
+Time depends on the server. The defaults and the shorter 64-token curve above have different workloads.
+The mock exercises transport and timing and does not generate real tool calls.
+With multiple seeds, variants or repeats, the first job per prompt supplies the wave baseline.
+Extra probes run after the paired measurements and outside their energy window. Only single-stream
+decode enters the paired screening verdict. Use `full` for small differences, `load` for sustained
+traffic and `longctx` for repeated cold and cached probes.
 
 ## Concurrency and the agentic mix (`load`)
 
@@ -655,7 +738,8 @@ larger sizes. Never edit the JSON by hand: results from different prompt-set ver
   per-request `spec_request`, output hash, priming TTFT, wall time, chunk trace `[ms since send, chars, cumulative
   tokens or -1, channel]`; agent: `conv`, `turn`; energy: `energy_j`, `decode_energy_j`, `j_per_tok`). Optional
   `energy` (sources, raw samples, idle power, note on what is measured) and `guard` (per item: pass, extracted
-  answer, tail of the reply).
+  answer, tail of the reply). The optional `balanced` section holds the matched c1 keys, per-level
+  summaries, individual wave requests, prefill measurements, tool probes, warm-up status and extra elapsed seconds.
 - `speedbench-load/1` (`load`): `levels` (per c; `energy` with `--power-cmd`), `mix`, `requests`, `energy`.
 - `speedbench-longctx/1` (`longctx`): `table` (per size), `requests`.
 

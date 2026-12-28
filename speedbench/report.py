@@ -86,6 +86,63 @@ def print_decode(doc, w=sys.stdout.write):
         w("quality guard: %d/%d passed%s%s\n" % (gd["passed"], gd["total"], ("; failed: " + ", ".join(failed)) if failed else "",
                                                  "; %d without an answer within max_tokens" % gd["truncated"]
                                                  if gd.get("truncated") else ""))
+    if doc.get("balanced"):
+        print_balanced(doc["balanced"], w)
+
+
+def print_balanced(screen, w):
+    def fmt(x):
+        return "-" if x is None else str(x)
+    c1 = screen.get("c1")
+    if c1:
+        w("C1  %d/%d valid, %d failed, %d failed primes, %d reasoning only, %d early stops, %s end-to-end tok/s\n"
+          % (c1["valid"], c1["requests"], c1["failed"], c1["failed_primes"], c1["reasoning_only"],
+             c1["early_stop"], fmt(c1.get("e2e_tok_s"))))
+    w("Concurrent waves (screen only, %.2f s extra). Block includes TTFT and tail. Stream and TTFT are medians.\n"
+      % screen["elapsed_s"])
+    if any(lv.get("variant_requests") for lv in screen["levels"]):
+        w("Above c8 the rate includes tagged variants. Ratios use the eight original c1 prompts. "
+          "Hashes compare only those eight.\n")
+    elif any(lv["conc"] > 8 for lv in screen["levels"]):
+        w("Above c8 the task set grows. Only the original eight enter the hash check.\n")
+    w("  c   block t/s  vs c1  decode t/s  stream t/s  TTFT ms  p90 ms  valid  failed  in flight  peak  mean  same as c1\n")
+    for lv in screen["levels"]:
+        def peak(field):
+            values = lv.get(field) or []
+            return str(max(values)) if values else "-"
+        matches = ("%d/%d" % (lv["identical_vs_c1"], lv.get("matched_vs_c1", len(screen["baseline_keys"])))
+                   if "identical_vs_c1" in lv else "-")
+        if lv.get("failed_primes"):
+            w("c%d priming failed on %d requests. Withholding totals.\n" % (lv["conc"], lv["failed_primes"]))
+        w("%3d %11s %6s %11s %11s %8s %7s %3d/%-2d %7d %10s %5s %5s %11s\n" % (
+            lv["conc"], fmt(lv.get("block_tok_s")), fmt(lv.get("speedup_vs_c1")),
+            fmt(lv.get("decode_tok_s")), fmt(lv["median_stream_tok_s"]),
+            fmt(lv["median_ttft_ms"]), fmt(lv["p90_ttft_ms"]), lv["valid_decode"], lv["requests"], lv["failed"],
+            peak("peak_in_flight_by_wave"), peak("peak_decoding_by_wave"), fmt(lv.get("mean_decoding")), matches))
+        if lv.get("early_stop") or lv.get("reasoning_only"):
+            w("      %d reasoning only, %d early stops\n" % (lv["reasoning_only"], lv["early_stop"]))
+        if any(v < lv["conc"] for v in lv.get("peak_decoding_by_wave", [])):
+            w("      At least one wave had fewer overlapping text streams than requested.\n")
+    if not screen["warmup"].get("ok"):
+        w("Warning: no successful long warm-up. First prefill may include startup costs.\n")
+    w("Fresh prefill (input less reported cache / full TTFT, ? = assuming uncached)\n")
+    w("  target    actual  cached   TTFT ms   prefill t/s   corpus\n")
+    for row in screen["prefill"]:
+        if row["ok"]:
+            w("%8d %9d %7s %9.1f %13.1f   %s\n" % (
+                row["context"], row["prompt_tokens"], "?" if row.get("cached_tokens") is None else row["cached_tokens"],
+                row["ttft_s"] * 1000, row["prefill_tok_s"], row.get("corpus", "-")))
+        else:
+            w("%8d  %s: %s\n" % (row["context"], "skipped" if row.get("skipped") else "FAILED", row["error"]))
+
+    if screen.get("tools"):
+        w("Tool probes (excluded from decode)   parsed  tokens  events   TTFT ms   total ms  finish\n")
+        for r in screen["tools"]:
+            def ms(key):
+                return round(r[key] * 1000, 1) if r.get(key) is not None else "-"
+            w("  %-33s %6s %7s %7s %9s %10s  %s\n" % (
+                r["id"], "yes" if r["parsed"] else "no", fmt(r.get("completion_tokens")), fmt(r.get("n_chunks")),
+                ms("ttft_s"), ms("total_s"), r.get("error") or r.get("finish_reason")))
 
 
 def print_load(doc, w=sys.stdout.write):

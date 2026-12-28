@@ -13,7 +13,7 @@ HORIZONS = (64, 128, 192)
 CHECKED = ("mode", "max_tokens", "temperature", "top_p", "effort", "effort_field", "conc", "seeds", "variants",
            "repeats", "prime", "skip_tools", "categories", "isolate")
 AGENT_MODES = ("agent", "agent-quick")
-SCREEN_MODES = ("quick", "agent-quick")
+SCREEN_MODES = ("quick", "agent-quick", "balanced")
 TREATMENT = ("model", "extra_body")          # may differ between arms (that is the A/B), reported
 DECOMP = (("step_ms", "step time (client, approx.)"), ("step_ms_server", "step time (server)"),
           ("tokens_per_step", "tokens per step"), ("accept_rate", "draft acceptance"),
@@ -81,6 +81,8 @@ def decode_valid(settings):
     """the one predicate for 'this request's decode is timed', shared by the analysis and the input checks.
     T>0 and agent turns: a short output (a sampled short answer, a tool call) is a sample of the workload, not a
     failure, and is timed from MIN_DECODE_SAMPLED tokens; full/quick at T=0 use run.MIN_DECODE_TOKENS (32)."""
+    if settings.get("mode") == "balanced":
+        return lambda r: bool(r.get("ok") and r.get("valid_decode"))
     if settings.get("temperature") or settings.get("mode") in AGENT_MODES:
         return lambda r: bool(r.get("ok") and r.get("tok_s") and (r.get("decode_tokens") or 0) >= MIN_DECODE_SAMPLED)
     return lambda r: bool(r.get("ok") and r.get("valid_decode"))
@@ -112,6 +114,9 @@ def check_inputs(As, Bs, force):
     for d in As + Bs:
         if d["prompt_set"]["sha256"] != ref["prompt_set"]["sha256"]:
             problems.append("%s: different prompt set" % name(d))
+        if ref["settings"].get("mode") == "balanced":
+            if ref["settings"].get("thinking") != d["settings"].get("thinking"):
+                problems.append("%s: different thinking modes" % name(d))
         for k in CHECKED:
             if d["settings"].get(k) != ref["settings"].get(k):
                 problems.append("%s: setting %s=%r differs from %r" % (name(d), k, d["settings"].get(k),
@@ -385,6 +390,11 @@ def analyse(As, Bs, a, boundary="exact"):
             hz[hh] = {"n": r["n_prompts"], "sd_d": r["sd_d"], "est": r["overall"]["est"]}
     out["horizons"] = hz
     out["runs"] = {name(d): {"summary": d["summary"], "block": d.get("block")} for d in As + Bs}
+    if s0["mode"] == "balanced":
+        from .registry import headline
+        for doc in As + Bs:
+            h = headline(doc)
+            out["runs"][name(doc)].update(waves=h.get("waves"), prefill=h.get("prefill"))
     return out
 
 
@@ -576,6 +586,13 @@ def report(out, As, Bs, problems, notes, a):
         report_decode(out, As, Bs, a, w)
     else:
         w("\nDECODE tok/s: %s\n" % out["verdict"])
+    if s0["mode"] == "balanced":
+        w("\nBALANCED  Descriptive only. The paired verdict covers single-stream decode.\n")
+        for label, run in out["runs"].items():
+            waves = ["c%s %s" % (c, row.get("block_tok_s") or "-") for c, row in (run.get("waves") or {}).items()]
+            sizes = ["%s tok %s" % (row.get("prompt_tokens") or n, row.get("prefill_tok_s") or "-")
+                     for n, row in (run.get("prefill") or {}).items()]
+            w("  %s   block tok/s  %s    prefill tok/s  %s\n" % (label, ", ".join(waves), ", ".join(sizes)))
     ib = out["identical_between_arms"]
     unit = "(prompt, seed) pairs" if s0_temp(As) else "prompts"
     w("\nOUTPUT IDENTITY (all runs, repeats and variants): %d/%d %s identical in A and B\n" % (ib[0], ib[1], unit))

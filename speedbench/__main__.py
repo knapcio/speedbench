@@ -4,7 +4,7 @@ import sys
 USAGE = """usage: python3 -m speedbench <command> [args]
 
 commands:
-  run       measure one endpoint (or two, interleaved) over the prompt set -> JSON result
+  run       measure one endpoint (or two, interleaved) over the prompt set (try --mode balanced for decode, waves and prefill)
   compare   paired A/B analysis of result files, with confidence interval, decomposition and step-time rule
   load      concurrency levels (aggregate and per-stream tok/s, TTFT) and the agentic mix
   longctx   prefill/TTFT curve and decode speed at long contexts, cold and prefix-cached
