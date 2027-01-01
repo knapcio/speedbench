@@ -38,6 +38,7 @@ python3 -m speedbench registry table --readme README.md                         
 |---|---|---|---|
 | `run --mode full`, two arms interleaved | 73 prompts x 256 tokens, c1 | ~9-10 min (+~6 s warm-up prefill) | **publishable** A/B verdict on decode tok/s (with zero dropped prompts); with `--preregister step` also on step time |
 | [`run --mode balanced`](#balanced) | 18 prompts × 96 tokens, matched c1/c4/c8, fresh 8K and 32K prefill, separate tool checks | ~2 min on the mock | **screening** |
+| [`run --mode release-gate`](#release-gate) | JSON, tool turns, think-copy waves and fresh/warm prefill through 128K | depends on context and output length | **release checks** |
 | `run --mode quick` | fixed 30-prompt subset x 160 tokens | ~2.5-3 min | **screening** (verdicts labelled SCREEN ONLY) |
 | `run --mode agent`, two arms interleaved | 8 conversations, 48 requests x 160 tokens, prefix cache | ~4.5-5 min (mock: 4.8 min) | TTFT of cached turns and turn latency: **publishable** with zero dropped turns, for effects consistent across conversations (history frozen, no luck; CI over 8 conversations); decode tok/s: indicative |
 | `run --mode agent-quick` | 4 conversations x 4 turns | ~1.5-2 min (mock: 1.8 min) | **screening** |
@@ -427,6 +428,47 @@ With multiple seeds, variants or repeats, the first job per prompt supplies the 
 Extra probes run after the paired measurements and outside their energy window. Only single-stream
 decode enters the paired screening verdict. Use `full` for small differences, `load` for sustained
 traffic and `longctx` for repeated cold and cached probes.
+
+## Release gate
+
+Use the same settings for the anchor release, previous build and candidate.
+
+```sh
+python3 -m speedbench run --url URL --mode release-gate --telemetry-local --out candidate.json
+python3 -m speedbench report candidate.json
+python3 -m speedbench compare --anchor anchor.json previous.json candidate.json \
+    --regression-threshold 0.5 --fail-on-regression --json checks.json
+```
+
+The [release workload](speedbench/release.py) gives answers room to finish after reasoning.
+The token caps are 640 for structured JSON with thinking off and on, 320 for tool calls and
+concise JSON answers to recorded tool results, and 1024 for verbatim copying after reasoning.
+The endpoint must honor `chat_template_kwargs.enable_thinking`. Check the reported JSON object,
+transition and exact copy counts. Calls are never executed. Use `--skip-tools` to omit both tool tasks.
+
+C1 always runs. By default, eight think-copy prompts run again at C4 and C8, then eight more
+join them at C16. Use `--levels 1` for C1 alone. Each size in `--contexts 8k,32k,128k` gets a
+fresh generated document and an immediate replay of the same request. Check the actual length,
+warm TTFT and cached tokens. Known context limits can cause skips.
+
+**Reading streams.** Across run modes, `stalls>150ms` counts gaps strictly over 150 ms between
+successive reasoning, answer or tool chunks. TTFT and trailing usage events are excluded.
+`max_gap_ms` is the longest gap. `step_ms` and `tok/step` show medians of per-request median
+gaps and tokens per step. JSON retains `p95_gap_ms` per request even with `--no-chunks`.
+Missing values in older results display as `-`.
+
+**Reading comparisons.** Three positional files also work in anchor, previous, candidate order.
+The last two files retain the paired analysis. The separate table marks `SLOWER` for a throughput
+drop or a latency or stall increase exceeding 0.5% against either reference. A first stall counts
+as a regression. Missing values are skipped. Inspect failed requests and skipped sizes before
+accepting a release. These thresholds are descriptive and sensitive to noise. With two files,
+release-gate runs or either threshold flag enable the table. `--fail-on-regression` exits 1 after
+writing any requested JSON if a row is flagged.
+
+**Local telemetry.** `--telemetry-local` samples the client machine before and after the workload
+using available readings from `nvidia-smi`, `sensors` and `/proc/meminfo`. Both reports show GPU
+temperature and clock, NVMe temperature and available RAM. Missing readings are harmless.
+Run on the serving machine to capture its hardware state.
 
 ## Concurrency and the agentic mix (`load`)
 

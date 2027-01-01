@@ -13,6 +13,8 @@ from concurrent.futures import ThreadPoolExecutor
 from . import longdoc, run, stats, workload
 from .longctx import parse_sizes
 
+STREAM_FIELDS = ("stalls_over_150ms", "max_gap_ms", "p95_gap_ms", "median_step_ms", "tok_per_step")
+
 def check_decode(r):
     """Report invalid observations explicitly. Keep them in the denominator."""
     if r.get("ok"):
@@ -24,21 +26,26 @@ def check_decode(r):
 
 
 def configure(a):
-    if a.mode != "balanced":
+    if a.mode not in run.WAVE_MODES:
         if a.levels is not None or a.contexts is not None:
-            raise SystemExit("--levels and --contexts require --mode balanced")
+            raise SystemExit("--levels and --contexts require --mode balanced or release-gate")
         return
+    gate = a.mode == "release-gate"
     if a.conc != 1 or a.categories or a.prompts:
-        raise SystemExit("balanced uses the bundled six categories and c1 baseline; use --levels for the waves")
+        raise SystemExit("%s uses bundled prompts and a c1 baseline. Use --levels for waves" % a.mode)
     if not a.prime:
-        raise SystemExit("balanced primes c1 for comparison with the replayed waves; omit --no-prime")
+        raise SystemExit("%s primes c1 for wave comparison. Omit --no-prime" % a.mode)
     if a.max_tokens <= run.MIN_DECODE_TOKENS:
-        raise SystemExit("balanced needs --max-tokens above %d" % run.MIN_DECODE_TOKENS)
+        raise SystemExit("%s needs --max-tokens above %d" % (a.mode, run.MIN_DECODE_TOKENS))
+    default_levels = "4,8,16" if gate else "4,8"
+    default_sizes = "8k,32k,128k" if gate else "8k,32k"
     try:
-        levels = [int(x) for x in (a.levels if a.levels is not None else "4,8").split(",")]
-        sizes = parse_sizes(a.contexts if a.contexts is not None else "8k,32k")
+        levels = [int(x) for x in (a.levels if a.levels is not None else default_levels).split(",")]
+        sizes = parse_sizes(a.contexts if a.contexts is not None else default_sizes)
     except (ValueError, OverflowError):
         raise SystemExit("expected --levels 4,8 and --contexts 8k,32k") from None
+    if gate and 1 in levels:
+        levels.remove(1)  # --levels 1 runs the single-stream baseline alone.
     if not set(levels) <= {2, 4, 8, 16, 32, 64} or len(set(levels)) != len(levels):
         raise SystemExit("choose distinct --levels from 2,4,8,16,32,64 (c1 is already included)")
     if not sizes or min(sizes) < 256:
@@ -74,9 +81,10 @@ def wave(arm, jobs, a, prime=False):
     def send(job):
         try:
             gate.wait(timeout=30)
-            r = run.one(arm, job["prompt"], a, 1 if prime else a.max_tokens, job["seed"])
-            if not prime:
-                check_decode(run.derive(r))
+            if prime:
+                r = run.one(arm, job["prompt"], a, 1, job["seed"])
+            else:
+                r = run.measure_prompt(arm, job["prompt"], a, job["seed"])
         except Exception as exc:
             r = {"ok": False, "error": "wave worker failed: %r" % exc}
         r.update(id=job["prompt"]["id"], key=run.key_of(job))
@@ -112,6 +120,10 @@ def level(waves):
            "median_stream_tok_s": round(statistics.median(r["tok_s"] for r in valid), 2) if valid else None,
            "median_ttft_ms": round(statistics.median(times), 1) if times else None,
            "p90_ttft_ms": round(stats.quantile(times, 0.9), 1) if times else None}
+    row.update(run.stream_summary(ok))
+    if any("copy_match" in r for r in ok):
+        row["transitions"] = sum(r.get("transition", False) for r in ok)
+        row["copies"] = sum(r.get("copy_match", False) for r in ok)
     row["reasoning_only"] = sum(bool(r.get("reasoning_only")) for r in ok)
     row["early_stop"] = sum(r.get("finish_reason") == "stop" for r in ok)
     row["failed_primes"] = sum("prime" in r and not r["prime"]["ok"] for r in recs)
@@ -147,24 +159,30 @@ def prefill(arm, a, n, cpt, sources):
     if limit and n + 4 > limit:
         return dict(row, skipped=True, error="over model limit %d" % limit)
     salt = uuid.uuid4().hex
-    kind = "prose" if n <= 8192 else "mixed"
-    source = sources[kind]
+    gate = getattr(a, "mode", None) == "release-gate"
+    kind = "generated" if gate else "prose" if n <= 8192 else "mixed"
+    source = None if gate else sources[kind]
     question = "Summarize the main topics and explain three important decisions in this document."
     doc, counted, converged = longdoc.sized(
         arm.url, arm.model, n, cpt, salt=salt, question=question, headers=arm.headers, tries=4,
-        source=lambda size, tag: workload.document(source, size, tag))
+        source=None if gate else lambda size, tag: workload.document(source, size, tag))
     row.update(salt=salt, tokenized=counted, sizing_converged=converged, corpus=kind,
-               corpus_sha256=hashlib.sha256(source.encode()).hexdigest())
-    if len(doc) >= len(source) and (counted is None or counted < n * 0.98):
+               corpus_sha256=hashlib.sha256((doc.partition("\n")[2] if gate else source).encode()).hexdigest())
+    if not gate and len(doc) >= len(source) and (counted is None or counted < n * 0.98):
         return dict(row, skipped=True, error="above frozen corpus size, use longctx")
     if limit and counted and counted + 4 > limit:
         return dict(row, skipped=True, error="over model limit %d" % limit)
-    r = run.one(arm, {"messages": longdoc.messages(doc, question)}, a, 4, metrics=a.metrics)
-    for k in ("ttft_s", "prompt_tokens", "cached_tokens", "completion_tokens", "error", "spec"):
+    prompt = {"messages": longdoc.messages(doc, question)}
+    fields = ("ttft_s", "prompt_tokens", "cached_tokens", "completion_tokens", "error", "spec") + STREAM_FIELDS
+    r = run.one(arm, prompt, a, 4, metrics=a.metrics)
+    for k in fields:
         if k in r:
             row[k] = r[k]
     if not r["ok"]:
         return row
+    if gate:
+        warm = run.one(arm, prompt, a, 4, metrics=a.metrics)
+        row["warm"] = {k: warm[k] for k in ("ok",) + fields if k in warm}
     n_input, cached, ttft = r.get("prompt_tokens"), r.get("cached_tokens") or 0, r.get("ttft_s")
     if (not isinstance(n_input, int) or not isinstance(cached, int) or not 0 <= cached < n_input
             or not ttft or ttft <= 0):
@@ -177,9 +195,12 @@ def prefill(arm, a, n, cpt, sources):
 
 def tool_probe(arm, a, p, seed):
     """Observe the streamed tool call. Never execute it."""
-    r = run.one(arm, p, a, a.max_tokens, seed)
-    out = {k: r[k] for k in ("ok", "error", "ttft_s", "total_s", "completion_tokens", "finish_reason",
-                              "n_chunks", "tool_calls", "sha256") if k in r}
+    cap = min(a.max_tokens, p.get("max_tokens", a.max_tokens))
+    r = run.one(arm, p, a, cap, seed)
+    fields = ("ok", "error", "ttft_s", "total_s", "completion_tokens", "finish_reason", "n_chunks", "tool_calls", "sha256")
+    out = {k: r[k] for k in fields + STREAM_FIELDS if k in r}
+    if "thinking" in p:
+        out.update(max_tokens=cap, thinking=p["thinking"])
     calls = (r.get("text") or {}).get("tool_calls") or []
     names = {t["function"]["name"] for t in p["tools"]}
     try:
@@ -221,7 +242,7 @@ def measure(arm, a, body, jobs, results, cpt):
             row["identical_vs_c1"] = sum(by_key[ref["key"]]["sha256"] == ref["sha256"] for ref in refs)
         levels.append(row)
     contexts = []
-    sources = workload.sources()
+    sources = workload.sources() if a.mode == "balanced" else None
     for n in a.contexts:
         if not a.quiet:
             print("%s: prefill ~%d tokens" % (arm.label, n), file=sys.stderr, flush=True)
