@@ -7,13 +7,13 @@ import os
 import statistics
 import sys
 
-from . import guard as G, stats as S
+from . import guard as G, regression, run, stats as S, telemetry
 
 HORIZONS = (64, 128, 192)
 CHECKED = ("mode", "max_tokens", "temperature", "top_p", "effort", "effort_field", "conc", "seeds", "variants",
            "repeats", "prime", "skip_tools", "categories", "isolate")
 AGENT_MODES = ("agent", "agent-quick")
-SCREEN_MODES = ("quick", "agent-quick", "balanced")
+SCREEN_MODES = ("quick", "agent-quick") + run.WAVE_MODES
 TREATMENT = ("model", "extra_body")          # may differ between arms (that is the A/B), reported
 DECOMP = (("step_ms", "step time (client, approx.)"), ("step_ms_server", "step time (server)"),
           ("tokens_per_step", "tokens per step"), ("accept_rate", "draft acceptance"),
@@ -81,7 +81,7 @@ def decode_valid(settings):
     """the one predicate for 'this request's decode is timed', shared by the analysis and the input checks.
     T>0 and agent turns: a short output (a sampled short answer, a tool call) is a sample of the workload, not a
     failure, and is timed from MIN_DECODE_SAMPLED tokens; full/quick at T=0 use run.MIN_DECODE_TOKENS (32)."""
-    if settings.get("mode") == "balanced":
+    if settings.get("mode") in run.WAVE_MODES:
         return lambda r: bool(r.get("ok") and r.get("valid_decode"))
     if settings.get("temperature") or settings.get("mode") in AGENT_MODES:
         return lambda r: bool(r.get("ok") and r.get("tok_s") and (r.get("decode_tokens") or 0) >= MIN_DECODE_SAMPLED)
@@ -114,7 +114,7 @@ def check_inputs(As, Bs, force):
     for d in As + Bs:
         if d["prompt_set"]["sha256"] != ref["prompt_set"]["sha256"]:
             problems.append("%s: different prompt set" % name(d))
-        if ref["settings"].get("mode") == "balanced":
+        if ref["settings"].get("mode") in run.WAVE_MODES:
             if ref["settings"].get("thinking") != d["settings"].get("thinking"):
                 problems.append("%s: different thinking modes" % name(d))
         for k in CHECKED:
@@ -390,7 +390,7 @@ def analyse(As, Bs, a, boundary="exact"):
             hz[hh] = {"n": r["n_prompts"], "sd_d": r["sd_d"], "est": r["overall"]["est"]}
     out["horizons"] = hz
     out["runs"] = {name(d): {"summary": d["summary"], "block": d.get("block")} for d in As + Bs}
-    if s0["mode"] == "balanced":
+    if s0["mode"] in run.WAVE_MODES:
         from .registry import headline
         for doc in As + Bs:
             h = headline(doc)
@@ -570,6 +570,8 @@ def report(out, As, Bs, problems, notes, a):
     d = out["decode"]
     o = d["overall"] if d else None
     w("speedbench compare  A=%s  B=%s\n" % (" + ".join(out["A"]), " + ".join(out["B"])))
+    for doc in As + Bs:
+        telemetry.display(doc, w)
     for p in problems:
         w("WARNING (forced): %s\n" % p)
     for m in out.get("session_warnings") or []:
@@ -586,12 +588,12 @@ def report(out, As, Bs, problems, notes, a):
         report_decode(out, As, Bs, a, w)
     else:
         w("\nDECODE tok/s: %s\n" % out["verdict"])
-    if s0["mode"] == "balanced":
-        w("\nBALANCED  Descriptive only. The paired verdict covers single-stream decode.\n")
-        for label, run in out["runs"].items():
-            waves = ["c%s %s" % (c, row.get("block_tok_s") or "-") for c, row in (run.get("waves") or {}).items()]
+    if s0["mode"] in run.WAVE_MODES:
+        w("\n%s  Descriptive only. The paired verdict covers single-stream decode.\n" % s0["mode"].upper())
+        for label, info in out["runs"].items():
+            waves = ["c%s %s" % (c, row.get("block_tok_s") or "-") for c, row in (info.get("waves") or {}).items()]
             sizes = ["%s tok %s" % (row.get("prompt_tokens") or n, row.get("prefill_tok_s") or "-")
-                     for n, row in (run.get("prefill") or {}).items()]
+                     for n, row in (info.get("prefill") or {}).items()]
             w("  %s   block tok/s  %s    prefill tok/s  %s\n" % (label, ", ".join(waves), ", ".join(sizes)))
     ib = out["identical_between_arms"]
     unit = "(prompt, seed) pairs" if s0_temp(As) else "prompts"
@@ -853,7 +855,10 @@ def _g(x):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="speedbench compare", description=__doc__)
-    ap.add_argument("files", nargs="*", help="A.json B.json (one run per arm)")
+    ap.add_argument("files", nargs="*", help="[anchor.json ...] previous.json candidate.json")
+    ap.add_argument("--anchor", help="fixed reference in addition to the previous run")
+    ap.add_argument("--regression-threshold", type=float, help="flag losses above this percentage (default 0.5)")
+    ap.add_argument("--fail-on-regression", action="store_true", help="exit 1 for any SLOWER row")
     ap.add_argument("--a", nargs="+", default=[], help="run files of arm A")
     ap.add_argument("--b", nargs="+", default=[], help="run files of arm B")
     ap.add_argument("--boot-prior", type=float, default=1.0,
@@ -874,20 +879,40 @@ def main(argv=None):
     ap.add_argument("--force", action="store_true", help="compare runs that fail the compatibility checks")
     ap.add_argument("--json", help="write the full analysis as JSON")
     a = ap.parse_args(argv)
+    threshold = 0.5 if a.regression_threshold is None else a.regression_threshold
+    if not math.isfinite(threshold) or threshold < 0:
+        ap.error("--regression-threshold must be a finite nonnegative percentage")
+    references = [a.anchor] if a.anchor else []
     fa, fb = a.a, a.b
     if a.files:
-        if fa or fb or len(a.files) != 2:
-            raise SystemExit("give either two positional files or --a ... --b ...")
-        fa, fb = [a.files[0]], [a.files[1]]
+        if fa or fb or len(a.files) < 2:
+            raise SystemExit("give at least two positional files or --a ... --b ...")
+        references.extend(a.files[:-2])
+        fa, fb = [a.files[-2]], [a.files[-1]]
     if not fa or not fb:
         raise SystemExit("need at least one run per arm")
     As, Bs = [load(p) for p in fa], [load(p) for p in fb]
     problems, notes, boundary = check_inputs(As, Bs, a.force)
+    arms = {}
+    for i, path in enumerate(references):
+        anchor = load(path)
+        issues, warnings, _ = check_inputs([anchor], Bs, a.force)
+        problems.extend("anchor: " + issue for issue in issues)
+        notes.extend("anchor: " + warning for warning in warnings)
+        arms["anchor" if i == 0 else "reference%d" % i] = [anchor]
     out = analyse(As, Bs, a, boundary)
     report(out, As, Bs, problems, notes, a)
+    if arms or a.regression_threshold is not None or a.fail_on_regression or As[0]["settings"]["mode"] == "release-gate":
+        for label, docs in arms.items():
+            print("%s = %s" % (label, name(docs[0])))
+            telemetry.display(docs[0], sys.stdout.write)
+        arms.update(previous=As, candidate=Bs)
+        out["release_checks"] = regression.compare(arms, threshold, sys.stdout.write)
     if a.json:
         with open(a.json, "w", encoding="utf-8") as f:
             json.dump(out, f, indent=1, default=str)
+    if a.fail_on_regression and out["release_checks"]["regressions"]:
+        raise SystemExit(1)
     return out
 
 

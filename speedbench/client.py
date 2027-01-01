@@ -11,6 +11,8 @@ import time
 import urllib.error
 import urllib.request
 
+from . import stats
+
 REASONING_KEYS = ("reasoning_content", "reasoning")
 
 
@@ -65,7 +67,7 @@ def stream_chat(base_url, body, timeout=900, headers=None, clock=time.perf_count
     h.update(headers or {})
     req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=h)
     S = {"t_first": None, "t_last": None, "usage": None, "finish": None, "content": [], "reasoning": [],
-         "tools": {}, "chunks": [], "n_events": 0, "ev_after_first": 0, "n_steps": 0, "extras": {}}
+         "tools": {}, "chunks": [], "gaps": [], "n_events": 0, "ev_after_first": 0, "n_steps": 0, "extras": {}}
     t_send = clock()
     try:
         resp = urllib.request.urlopen(req, timeout=timeout)
@@ -104,7 +106,14 @@ def stream_chat(base_url, body, timeout=900, headers=None, clock=time.perf_count
     if reasoning_tokens is None:
         reasoning_tokens = _reasoning_tokens_from_chunks(chunks)
     t_first, t_last = S["t_first"], S["t_last"]
+    gaps = S["gaps"]
+    timed = chunks[-1][2] - chunks[0][2] if exact else usage["completion_tokens"] - 1
     return {
+        "tok_per_step": timed / S["n_steps"] if S["n_steps"] else None,
+        "stalls_over_150ms": sum(g > 150 for g in gaps),
+        "max_gap_ms": round(max(gaps), 3) if gaps else None,
+        "p95_gap_ms": round(stats.quantile(gaps, 0.95), 3) if gaps else None,
+        "median_step_ms": round(stats.quantile(gaps, 0.5), 3) if gaps else None,
         "t_send": t_send, "ttft_s": None if t_first is None else t_first - t_send,
         "decode_s": None if t_first is None else t_last - t_first, "total_s": t_end - t_send,
         "prompt_tokens": usage.get("prompt_tokens"), "completion_tokens": usage["completion_tokens"],
@@ -167,6 +176,8 @@ def _event(S, data, now, t_send):
         cum = -1 if cum is None else cum
         if S["t_first"] is None:
             S["t_first"] = now
+        else:
+            S["gaps"].append(round((now - S["t_last"]) * 1000, 6))
         S["t_last"] = now
         S["n_steps"] = S["ev_after_first"]
         S["chunks"].append([round((now - t_send) * 1000, 2), got, cum, chan])

@@ -10,6 +10,7 @@ import argparse
 import json
 import sys
 
+from . import run, telemetry
 from .load import gmean_ci
 
 import math
@@ -40,12 +41,31 @@ def _ci(g, nd):
     return (f + " [" + f + ", " + f + "]") % (g["gmean"], g["ci"][0], g["ci"][1])
 
 
-def print_decode(doc, w=sys.stdout.write):
+def print_streams(doc, w):
+    def line(label, stalls, gap, step, tokens, ttft):
+        w("%-16s %12s %11s %9s %9s %9s\n" % (label, stalls, gap, step, tokens, ttft))
+
+    w("Stream gaps (step_ms is the median inter-chunk gap)\n")
+    line("category", "stalls>150ms", "max_gap_ms", "step_ms", "tok/step", "TTFT ms")
+    groups = dict(run.stream_groups(doc["requests"]))
+    for lv in (doc.get("balanced") or {}).get("levels", []):
+        groups["wave c%d" % lv["conc"]] = lv
+    for name, row in groups.items():
+        line(name, *(row.get(k) if row.get(k) is not None else "-" for k in
+                     ("stalls_over_150ms", "max_gap_ms", "median_step_ms", "tok_per_step", "median_ttft_ms")))
+        if "json_objects" in row:
+            w("  JSON objects returned %d/%d\n" % (row["json_objects"], row["answers"]))
+
+
+def print_decode(doc, w=None):
+    w = w or sys.stdout.write
     reqs = [r for r in doc["requests"] if r.get("kind") == "measure" and r.get("ok") and r.get("valid_decode")]
     m = doc.get("meta") or {}
     w("%s  [%s, %s %s, %s]  mode %s, %d valid requests\n" % (
         doc["label"], m.get("model") or doc["arm"].get("model"), m.get("engine") or doc["arm"].get("engine"),
         m.get("engine_version") or "", m.get("quant") or "", doc["settings"]["mode"], len(reqs)))
+    telemetry.display(doc, w)
+    print_streams(doc, w)
     srcs = sorted({r.get("steps_source") or "-" for r in reqs})
     w("steps from %s%s\n" % ("/".join(srcs), "" if set(srcs) <= {"metrics", "response"} else
                              " (stream events: valid only if the server emits one event per engine step)"))
@@ -119,6 +139,9 @@ def print_balanced(screen, w):
             fmt(lv.get("decode_tok_s")), fmt(lv["median_stream_tok_s"]),
             fmt(lv["median_ttft_ms"]), fmt(lv["p90_ttft_ms"]), lv["valid_decode"], lv["requests"], lv["failed"],
             peak("peak_in_flight_by_wave"), peak("peak_decoding_by_wave"), fmt(lv.get("mean_decoding")), matches))
+        if "copies" in lv:
+            w("      think-copy  %d/%d reasoning to answer transitions, %d exact copies\n" %
+              (lv["transitions"], lv["requests"], lv["copies"]))
         if lv.get("early_stop") or lv.get("reasoning_only"):
             w("      %d reasoning only, %d early stops\n" % (lv["reasoning_only"], lv["early_stop"]))
         if any(v < lv["conc"] for v in lv.get("peak_decoding_by_wave", [])):
@@ -134,6 +157,13 @@ def print_balanced(screen, w):
                 row["ttft_s"] * 1000, row["prefill_tok_s"], row.get("corpus", "-")))
         else:
             w("%8d  %s: %s\n" % (row["context"], "skipped" if row.get("skipped") else "FAILED", row["error"]))
+
+        if row.get("warm"):
+            warm = row["warm"]
+            ttft = warm.get("ttft_s")
+            w("          Warm replay  TTFT %s ms, cached %s tokens%s\n" % (
+                round(ttft * 1000, 1) if ttft is not None else "-", fmt(warm.get("cached_tokens")),
+                "  " + warm["error"] if warm.get("error") else ""))
 
     if screen.get("tools"):
         w("Tool probes (excluded from decode)   parsed  tokens  events   TTFT ms   total ms  finish\n")

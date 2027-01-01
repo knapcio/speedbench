@@ -59,8 +59,12 @@ def build(body):
     return {"version": VERSION, "prompts": decode, "pool": pool, "tools": [by_id[k] for k in TOOLS]}
 
 
-def load(body):
-    data = build(body)
+def load(body, mode="balanced", skip_tools=False):
+    if mode == "release-gate":
+        from . import release
+        data = release.build(skip_tools)
+    else:
+        data = build(body)
     raw = json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
     return data, hashlib.sha256(raw).hexdigest()
 

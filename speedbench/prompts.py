@@ -25,6 +25,9 @@ def load(path=None):
 
 
 def select(body, mode="full", skip_tools=False, categories=None):
+    if mode == "release-gate":
+        from . import release
+        return release.build(skip_tools)["prompts"]
     if mode == "balanced":
         from . import workload
         return workload.build(body)["prompts"]

@@ -1,6 +1,6 @@
 """speedbench run: measure one or two OpenAI-compatible endpoints over a frozen workload.
 
-Modes: balanced (decode, concurrency and prefill), full / quick (one request per prompt)
+Modes: balanced and release-gate (decode, waves and prefill), full / quick (one request per prompt)
 and agent / agent-quick (multi-turn conversations using the prefix cache). Options add engine
 counters (--metrics), energy per token (--power-cmd) and a quality guard (--quality-guard)."""
 import argparse
@@ -18,9 +18,10 @@ import threading
 import time
 import uuid
 
-from . import __version__, agent, client, engines, guard, longdoc, meta as M, power, prompts as P
+from . import __version__, agent, client, engines, guard, longdoc, meta as M, power, prompts as P, telemetry
 
 MIN_DECODE_TOKENS = 32
+WAVE_MODES = ("balanced", "release-gate")
 # request fields the benchmark controls; --extra-body / arm extras may not override them
 PROTECTED = {"model", "messages", "stream", "stream_options", "max_tokens", "max_completion_tokens", "temperature",
              "top_p", "seed", "tools", "tool_choice", "reasoning_effort", "n", "ignore_eos", "min_tokens",
@@ -126,6 +127,8 @@ def build_body(arm, prompt, a, max_tokens, seed=None):
             body[k] = dict(body[k], **v)
         else:
             body[k] = v
+    if "thinking" in prompt and a.mode == "release-gate":
+        body.setdefault("chat_template_kwargs", {})["enable_thinking"] = prompt["thinking"]
     body["max_tokens"] = max_tokens          # never overridable (the priming request must stay at 1 token)
     return body
 
@@ -173,6 +176,7 @@ def derive(r):
     r["tok_s"] = dt / r["decode_s"] if r["decode_s"] and r["decode_s"] > 0 and dt > 0 else None
     r["steps_stream"] = steps
     decompose(r, steps, dt)
+    r["tok_per_step"] = r.get("tokens_per_step")
     r["valid_decode"] = r["tok_s"] is not None and r["decode_tokens"] >= MIN_DECODE_TOKENS
     return r
 
@@ -291,6 +295,20 @@ def key_of(job):
     return k
 
 
+def measure_prompt(arm, prompt, a, seed, metrics=False):
+    gate = a.mode == "release-gate"
+    cap = min(a.max_tokens, prompt["max_tokens"]) if gate else a.max_tokens
+    r = derive(one(arm, prompt, a, cap, seed, metrics=metrics))
+    if a.mode in WAVE_MODES:
+        from .balanced import check_decode
+        check_decode(r)
+    if gate:
+        from .release import check_answer
+        r.update(max_tokens=cap, thinking=prompt["thinking"])
+        check_answer(r, prompt)
+    return r
+
+
 def run_jobs(arms, jobs, a, log, results):
     """c1: strictly sequential; with two arms the order alternates A B / B A per job (ABBA blocks)."""
     for n, job in enumerate(jobs):
@@ -306,13 +324,10 @@ def run_jobs(arms, jobs, a, log, results):
             if a.prime and a.conc == 1:
                 pr = one(arm, p, a, 1, job["seed"])
                 rec["prime"] = {k: pr.get(k) for k in ("ok", "ttft_s", "prompt_tokens", "cached_tokens", "error")}
-            r = derive(one(arm, p, a, a.max_tokens, job["seed"], metrics=a.metrics))
-            if a.mode == "balanced":
-                from .balanced import check_decode
-                check_decode(r)
-                if not rec["prime"]["ok"]:
-                    r["valid_decode"] = False
-                    r["decode_note"] = "priming failed"
+            r = measure_prompt(arm, p, a, job["seed"], metrics=a.metrics)
+            if a.mode in WAVE_MODES and not rec["prime"]["ok"]:
+                r["valid_decode"] = False
+                r["decode_note"] = "priming failed"
             t_send = r.pop("t_send", None)
             if getattr(a, "sampler", None) is not None and t_send is not None:
                 rec["t_send_rel"] = round(t_send - a.sampler.origin, 4)
@@ -362,6 +377,40 @@ def run_concurrent(arm, jobs, a, log, results):
 
 
 # --------------------------------------------------------------------------------------------- summary
+def stream_summary(records):
+    """Count stalls even on short answers. Missing observations are distinct from zero."""
+    out = {}
+    for key, reduce in (("stalls_over_150ms", sum), ("max_gap_ms", max),
+                        ("median_step_ms", statistics.median), ("tok_per_step", statistics.median)):
+        values = [r[key] for r in records if r.get(key) is not None]
+        if values:
+            out[key] = round(reduce(values), 3)
+    return out
+
+
+def stream_groups(records):
+    """Category diagnostics, including answers too short for decode statistics."""
+    groups = {}
+    for r in records:
+        if r.get("kind") != "measure" or not r.get("ok"):
+            continue
+        category = r["category"]
+        if category == "structured" and "thinking" in r:
+            category += "-on" if r["thinking"] else "-off"
+        groups.setdefault(category, []).append(r)
+        groups.setdefault("ALL", []).append(r)
+    for category, rows in groups.items():
+        row = stream_summary(rows)
+        for key, field, scale in (("ttft_s", "median_ttft_ms", 1000), ("tok_s", "median_tok_s", 1)):
+            values = [r[key] for r in rows if r.get(key) is not None and (key != "tok_s" or r.get("valid_decode"))]
+            if values:
+                row[field] = round(statistics.median(values) * scale, 3)
+        if any("json_object" in r for r in rows) and category != "ALL":
+            row["json_objects"] = sum(r.get("json_object", False) for r in rows)
+            row["answers"] = len(rows)
+        yield category, row
+
+
 def summarize(recs, conc_wall=None, agent_mode=False, idle_w=None, isolate=None):
     meas = [r for r in recs if r["kind"] == "measure"]
     ok = [r for r in meas if r.get("ok")]
@@ -380,6 +429,10 @@ def summarize(recs, conc_wall=None, agent_mode=False, idle_w=None, isolate=None)
              "aggregate_tok_s": round(sum(r["decode_tokens"] for r in rs) / sum(r["decode_s"] for r in rs), 2),
              "median_ttft_ms": round(statistics.median(r["ttft_s"] for r in rs) * 1000, 1),
              "truncated_frac": round(sum(r.get("finish_reason") == "length" for r in rs) / len(rs), 3)}
+        streams = stream_summary([r for r in ok if c == "ALL" or r["category"] == c])
+        for key in ("stalls_over_150ms", "max_gap_ms"):
+            if key in streams:
+                s[key] = streams[key]
         rt = [r["reasoning_tokens"] / r["completion_tokens"] for r in rs if r.get("reasoning_tokens") is not None]
         if rt:
             s["reasoning_token_frac"] = round(statistics.fmean(rt), 3)
@@ -442,12 +495,13 @@ def main(argv=None):
     ap.add_argument("--label", default=None, help="label of this run (single-arm mode)")
     ap.add_argument("--block", default=None, help="boot/block id recorded in the result (e.g. boot1)")
     ap.add_argument("--out", default=None, help="output JSON (single arm) or prefix (two arms)")
-    ap.add_argument("--mode", choices=["full", "quick", "balanced", "agent", "agent-quick"], default="full",
-                    help="balanced: 18 x 96 plus matched c4/c8 waves and 8K/32K prefill; "
+    ap.add_argument("--mode", choices=["full", "quick", "balanced", "release-gate", "agent", "agent-quick"], default="full",
+                    help="release-gate runs JSON, tool turns, think-copy waves and fresh/warm prefill. "
+                         "balanced: 18 x 96 plus matched c4/c8 waves and 8K/32K prefill; "
                          "full: 73 prompts x 256 tokens; quick: 30 x 160 (screen); agent: 8 multi-turn conversations, "
                          "48 requests x 160 tokens (prefix cache); agent-quick: 4 conversations x 4 turns")
-    ap.add_argument("--levels", help="balanced: select from 2,4,8,16,32,64 (default 4,8). C1 always included")
-    ap.add_argument("--contexts", help="balanced: fresh prefill sizes in tokens (default 8k,32k)")
+    ap.add_argument("--levels", help="wave sizes 2,4,8,16,32,64 (default 4,8 plus 16 for release-gate). C1 included")
+    ap.add_argument("--contexts", help="prefill sizes (8k,32k for balanced or 8k,32k,128k for release-gate)")
     ap.add_argument("--isolate", choices=["text", "field", "none"], default="text",
                     help="agent modes: prefix-cache isolation between arms/runs: a salt line in the system message "
                          "(text), the cache_salt request field (field, vLLM), or none (separate fresh servers)")
@@ -490,6 +544,8 @@ def main(argv=None):
                     help="tokens of one long cold prefill in the warm-up, before anything is timed (0 = none)")
     ap.add_argument("--no-continuous-usage", action="store_true",
                     help="do not ask for per-chunk usage (stream_options.continuous_usage_stats)")
+    ap.add_argument("--telemetry-local", action="store_true",
+                    help="sample local temperatures, GPU clock and memory before and after the run")
     ap.add_argument("--keep-text", action="store_true", help="store generated text (hashes are always kept)")
     ap.add_argument("--no-chunks", dest="keep_chunks", action="store_false", help="do not store chunk traces")
     ap.add_argument("--timeout", type=float, default=900)
@@ -505,7 +561,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     agent_mode = a.mode in agent.MODES
     if a.max_tokens is None:
-        a.max_tokens = {"full": 256, "balanced": 96}.get(a.mode, 160)
+        a.max_tokens = {"full": 256, "balanced": 96, "release-gate": 1024}.get(a.mode, 160)
     from . import balanced
     balanced.configure(a)
     if a.sentinels is None:
@@ -557,9 +613,9 @@ def main(argv=None):
         n_selected = len({j["prompt"]["id"] for j in jobs})
     else:
         body, set_sha = P.load(a.prompts)
-        if a.mode == "balanced":
+        if a.mode in WAVE_MODES:
             from . import workload
-            body, set_sha = workload.load(body)
+            body, set_sha = workload.load(body, a.mode, a.skip_tools)
             prompts = body["prompts"]
         else:
             prompts = P.select(body, a.mode, a.skip_tools, cats)
@@ -567,6 +623,7 @@ def main(argv=None):
         n_selected = len(prompts)
     if not jobs:
         raise SystemExit("nothing selected")
+    snapshots = {"pre": telemetry.snapshot()} if a.telemetry_local else {}
     t0 = a.t0 = time.time()
     counters = {}
     for arm in arms:
@@ -589,7 +646,7 @@ def main(argv=None):
     try:
         for arm in arms:
             tokens = a.warmup_prefill
-            if a.mode == "balanced":
+            if a.mode in WAVE_MODES:
                 limit = balanced.model_limit(arm)
                 if limit:
                     tokens = min(tokens, int(limit * 0.9))
@@ -626,12 +683,15 @@ def main(argv=None):
             for lab in results:
                 power.annotate(results[lab], a.sampler)
     # Keep extra probes outside the decode energy window, sentinels and paired statistics.
-    if a.mode == "balanced":
+    if a.mode in WAVE_MODES:
         for arm in arms:
             warm = warmups[arm.label]
             screen = balanced.measure(arm, a, body, jobs, results[arm.label], warm.get("chars_per_token", 3.6))
             screen["warmup"] = {k: warm[k] for k in ("ok", "prompt_tokens", "error") if k in warm}
             screens[arm.label] = screen
+    elapsed = round(time.time() - t0, 1)
+    if snapshots:
+        snapshots["post"] = telemetry.snapshot()
     run_id = uuid.uuid4().hex
     settings = {k: getattr(a, k) for k in ("mode", "max_tokens", "temperature", "top_p", "effort", "effort_field",
                                            "conc", "repeats", "variants", "prime", "skip_tools",
@@ -651,6 +711,8 @@ def main(argv=None):
         settings["power"] = {"cmds": a.power_cmd, "kind": a.power_kind}
     if a.quality_guard:
         settings["quality_guard"] = {"max_tokens": a.guard_max_tokens}
+    # Per-prompt thinking controls are recorded on the individual release requests.
+    template_prompt = {"messages": []} if a.mode == "release-gate" else prompts[0]
     paths = []
     for arm in arms:
         recs = sorted(results[arm.label], key=lambda r: r["pos"])
@@ -658,19 +720,21 @@ def main(argv=None):
             "schema": "speedbench-result/1", "tool_version": __version__, "label": arm.label, "block": a.block,
             "run_id": run_id + "-" + arm.label, "session_id": run_id, "arms_in_session": [x.label for x in arms],
             "started": datetime.datetime.fromtimestamp(t0).astimezone().isoformat(timespec="seconds"),
-            "elapsed_s": round(time.time() - t0, 1),
+            "elapsed_s": elapsed,
             "prompt_set": {"version": body.get("version"), "sha256": set_sha, "n_selected": n_selected},
             "settings": settings, "arm": {"url": arm.url, "model": arm.model, "extra_body": arm.extra,
                                           "continuous_usage": arm.continuous_usage, "engine": arm.engine,
                                           "stats_field": arm.stats_field},
             "meta": M.collect(a, arm.meta, counters.get(arm.label), mode=a.mode),
             # the effective request minus the arm's own extra fields (those are the treatment, stored in arm)
-            "request_template": {k: v for k, v in build_body(arm, prompts[0], a, a.max_tokens).items()
+            "request_template": {k: v for k, v in build_body(arm, template_prompt, a, a.max_tokens).items()
                                  if k not in ("messages", "tools", "cache_salt") and k not in arm.extra},
             "server": arm.meta,
             "client": {"host": socket.gethostname(), "python": platform.python_version(),
                        "platform": platform.platform()},
             "summary": summarize(recs, wall, agent_mode, energy and energy.get("idle_w"), a.isolate), "requests": recs}
+        if snapshots:
+            doc["telemetry"] = snapshots
         if energy is not None:
             doc["energy"] = energy
             phase = energy.get("phase")
